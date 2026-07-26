@@ -194,6 +194,85 @@ public class IjkMediaCodecInfo {
         return candidate;
     }
 
+    public static IjkMediaCodecInfo setupDolbyVisionCandidate(
+            MediaCodecInfo codecInfo, String codecMimeType) {
+        if (codecInfo == null
+                || Build.VERSION.SDK_INT < Build.VERSION_CODES.N
+                || TextUtils.isEmpty(codecMimeType)) {
+            return null;
+        }
+
+        String codecName = codecInfo.getName();
+        if (TextUtils.isEmpty(codecName))
+            return null;
+
+        String normalizedName = codecName.toLowerCase(Locale.US);
+        if (normalizedName.endsWith(".secure")
+                || normalizedName.startsWith("omx.google.")
+                || normalizedName.startsWith("omx.ffmpeg.")
+                || normalizedName.startsWith("omx.avcodec.")
+                || normalizedName.startsWith("c2.android.")
+                || normalizedName.startsWith("c2.google.")) {
+            return null;
+        }
+
+        int rank = RANK_ACCEPTABLE;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (codecInfo.isSoftwareOnly())
+                return null;
+            if (codecInfo.isHardwareAccelerated())
+                rank = RANK_TESTED;
+        } else if (normalizedName.startsWith("omx.")
+                || normalizedName.startsWith("c2.")) {
+            rank = RANK_TESTED;
+        }
+
+        try {
+            CodecCapabilities capabilities =
+                    codecInfo.getCapabilitiesForType(codecMimeType);
+            if (capabilities == null)
+                return null;
+        } catch (Throwable e) {
+            Log.w(TAG, "Dolby Vision capabilities unavailable for " + codecName, e);
+            return null;
+        }
+
+        IjkMediaCodecInfo candidate = new IjkMediaCodecInfo();
+        candidate.mCodecInfo = codecInfo;
+        candidate.mRank = rank;
+        candidate.mMimeType = codecMimeType;
+        return candidate;
+    }
+
+    @TargetApi(Build.VERSION_CODES.JELLY_BEAN)
+    public boolean isProfileLevelSupported(int requiredProfile, int requiredLevel) {
+        if (mCodecInfo == null || TextUtils.isEmpty(mMimeType))
+            return false;
+
+        try {
+            CodecCapabilities capabilities =
+                    mCodecInfo.getCapabilitiesForType(mMimeType);
+            if (capabilities == null || capabilities.profileLevels == null)
+                return false;
+
+            int count = capabilities.profileLevels.length;
+            int[] profiles = new int[count];
+            int[] levels = new int[count];
+            for (int i = 0; i < count; i++) {
+                CodecProfileLevel profileLevel = capabilities.profileLevels[i];
+                if (profileLevel != null) {
+                    profiles[i] = profileLevel.profile;
+                    levels[i] = profileLevel.level;
+                }
+            }
+            return IjkDolbyVision.isProfileLevelSupported(
+                    profiles, levels, requiredProfile, requiredLevel);
+        } catch (Throwable e) {
+            Log.w(TAG, "Failed to query Dolby Vision profile/level", e);
+            return false;
+        }
+    }
+
     @TargetApi(Build.VERSION_CODES.JELLY_BEAN)
     public void dumpProfileLevels(String mimeType) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.JELLY_BEAN)

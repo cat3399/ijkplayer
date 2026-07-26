@@ -52,7 +52,7 @@ jobs:
       run: |
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends \
-          curl unzip \
+          curl unzip ffmpeg \
           pkg-config nasm yasm \
           make binutils
     - name: Install Android components
@@ -75,6 +75,12 @@ jobs:
         cd FFToolChain
         ./main.sh init -p android -l ijkffmpeg7
         ./main.sh compile -p android -l ijkffmpeg7 -c rebuild
+    - name: Test Dolby Vision signalling
+      run: |
+        ./tools/test-dolby-vision.sh
+        ./tools/test-dolby-vision-sample.sh
+    - name: Test Android player helpers
+      run: cd android/ijkplayer && ./gradlew :ijkplayer-cmake:testDebugUnitTest
     - name: Build android aar
       run: cd android && ./build-aar.sh
     - name: Verify dash demuxer enabled
@@ -88,6 +94,7 @@ jobs:
           test -s "$so"
           strings "$so" | grep -- "--enable-demuxer=dash"
           strings "$so" | grep -- "--enable-libxml2"
+          strings "$so" | grep -- "video/dolby-vision"
         done
     - name: Upload Release Asset
       env:

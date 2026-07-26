@@ -70,9 +70,23 @@ static IJKFF_Pipenode *func_open_video_decoder(IJKFF_Pipeline *pipeline, FFPlaye
     IJKFF_Pipeline_Opaque *opaque = pipeline->opaque;
     IJKFF_Pipenode        *node = NULL;
 
-    if (ffp->mediacodec_all_videos || ffp->mediacodec_avc || ffp->mediacodec_hevc || ffp->mediacodec_mpeg2)
+    if (ffp->mediacodec_all_videos || ffp->mediacodec_avc ||
+        ffp->mediacodec_hevc || ffp->mediacodec_mpeg2)
         node = ffpipenode_create_video_decoder_from_android_mediacodec(ffp, pipeline, opaque->weak_vout);
     if (!node) {
+        if (ffp->dolby_vision_state != FFP_PROPV_DOLBY_VISION_NONE) {
+            if (!ffp->dolby_vision_bl_compatible) {
+                /*
+                 * Profile 5 (and unsupported dual-layer profiles) cannot be
+                 * decoded as ordinary HEVC without producing invalid output.
+                 */
+                ALOGE("Dolby Vision profile %d has no safe base-layer fallback\n",
+                      ffp->dolby_vision_profile);
+                return NULL;
+            }
+            ffp_set_dolby_vision_state(
+                ffp, FFP_PROPV_DOLBY_VISION_BASE_LAYER_FALLBACK);
+        }
         node = ffpipenode_create_video_decoder_from_ffplay(ffp);
     }
 
@@ -97,7 +111,8 @@ static IJKFF_Pipenode *func_init_video_decoder(IJKFF_Pipeline *pipeline, FFPlaye
     IJKFF_Pipeline_Opaque *opaque = pipeline->opaque;
     IJKFF_Pipenode        *node = NULL;
 
-    if (ffp->mediacodec_all_videos || ffp->mediacodec_avc || ffp->mediacodec_hevc || ffp->mediacodec_mpeg2)
+    if (ffp->mediacodec_all_videos || ffp->mediacodec_avc ||
+        ffp->mediacodec_hevc || ffp->mediacodec_mpeg2)
         node = ffpipenode_init_decoder_from_android_mediacodec(ffp, pipeline, opaque->weak_vout);
 
     return node;

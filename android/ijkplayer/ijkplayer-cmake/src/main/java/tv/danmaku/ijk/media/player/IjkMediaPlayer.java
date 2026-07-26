@@ -140,6 +140,11 @@ public final class IjkMediaPlayer extends AbstractMediaPlayer {
     public static final int FFP_PROP_INT64_TCP_SPEED                        = 20200;
     public static final int FFP_PROP_INT64_LATEST_SEEK_LOAD_DURATION        = 20300;
     public static final int FFP_PROP_INT64_IMMEDIATE_RECONNECT              = 20211;
+    public static final int FFP_PROP_INT64_DOLBY_VISION_PROFILE             = 20400;
+    public static final int FFP_PROP_INT64_DOLBY_VISION_LEVEL               = 20401;
+    public static final int FFP_PROP_INT64_DOLBY_VISION_FLAGS               = 20402;
+    public static final int FFP_PROP_INT64_DOLBY_VISION_STATE               = 20403;
+    public static final int FFP_PROP_INT64_DOLBY_VISION_BL_COMPATIBILITY_ID = 20404;
     //----------------------------------------
 
     @AccessedByNative
@@ -756,6 +761,40 @@ public final class IjkMediaPlayer extends AbstractMediaPlayer {
         return (int)_getPropertyLong(FFP_PROP_INT64_VIDEO_DECODER, FFP_PROPV_DECODER_UNKNOWN);
     }
 
+    /** Returns the signalled Dolby Vision profile number, for example 5 or 8. */
+    public int getDolbyVisionProfile() {
+        return (int) _getPropertyLong(FFP_PROP_INT64_DOLBY_VISION_PROFILE, 0);
+    }
+
+    /** Returns the signalled Dolby Vision level number. */
+    public int getDolbyVisionLevel() {
+        return (int) _getPropertyLong(FFP_PROP_INT64_DOLBY_VISION_LEVEL, 0);
+    }
+
+    /**
+     * Returns a bitmask composed from the {@code IjkDolbyVision.FLAG_*}
+     * values.
+     */
+    public int getDolbyVisionFlags() {
+        return (int) _getPropertyLong(FFP_PROP_INT64_DOLBY_VISION_FLAGS, 0);
+    }
+
+    public int getDolbyVisionBlCompatibilityId() {
+        return (int) _getPropertyLong(
+                FFP_PROP_INT64_DOLBY_VISION_BL_COMPATIBILITY_ID, 0);
+    }
+
+    /**
+     * Returns one of the {@code IjkDolbyVision.STATE_*} values.
+     *
+     * <p>Only {@link IjkDolbyVision#STATE_HARDWARE} means that the selected
+     * MediaCodec is a profile-compatible Dolby Vision decoder.</p>
+     */
+    public int getDolbyVisionState() {
+        return (int) _getPropertyLong(
+                FFP_PROP_INT64_DOLBY_VISION_STATE, IjkDolbyVision.STATE_NONE);
+    }
+
     public float getVideoOutputFramesPerSecond() {
         return _getPropertyFloat(PROP_FLOAT_VIDEO_OUTPUT_FRAMES_PER_SECOND, 0.0f);
     }
@@ -1228,6 +1267,8 @@ public final class IjkMediaPlayer extends AbstractMediaPlayer {
 
             Log.i(TAG, String.format(Locale.US, "onSelectCodec: mime=%s, profile=%d, level=%d", mimeType, profile, level));
             ArrayList<IjkMediaCodecInfo> candidateCodecList = new ArrayList<IjkMediaCodecInfo>();
+            boolean isDolbyVision =
+                    IjkDolbyVision.MIME_TYPE.equalsIgnoreCase(mimeType);
             int numCodecs = MediaCodecList.getCodecCount();
             for (int i = 0; i < numCodecs; i++) {
                 MediaCodecInfo codecInfo = MediaCodecList.getCodecInfoAt(i);
@@ -1239,22 +1280,41 @@ public final class IjkMediaPlayer extends AbstractMediaPlayer {
                 if (types == null)
                     continue;
 
-                for(String type: types) {
-                    if (TextUtils.isEmpty(type))
-                        continue;
-
+                for (String type : types)
                     Log.d(TAG, String.format(Locale.US, "    mime: %s", type));
-                    if (!type.equalsIgnoreCase(mimeType))
-                        continue;
 
-                    IjkMediaCodecInfo candidate = IjkMediaCodecInfo.setupCandidate(codecInfo, mimeType);
-                    if (candidate == null)
-                        continue;
+                String codecMimeType = IjkDolbyVision.resolveCodecMimeType(
+                        codecInfo.getName(), types, mimeType);
+                if (codecMimeType == null)
+                    continue;
 
-                    candidateCodecList.add(candidate);
-                    Log.i(TAG, String.format(Locale.US, "candidate codec: %s rank=%d", codecInfo.getName(), candidate.mRank));
-                    candidate.dumpProfileLevels(mimeType);
+                IjkMediaCodecInfo candidate = isDolbyVision
+                        ? IjkMediaCodecInfo.setupDolbyVisionCandidate(
+                                codecInfo, codecMimeType)
+                        : IjkMediaCodecInfo.setupCandidate(
+                                codecInfo, codecMimeType);
+                if (candidate == null)
+                    continue;
+
+                if (isDolbyVision
+                        && !candidate.isProfileLevelSupported(profile, level)) {
+                    Log.w(TAG, String.format(
+                            Locale.US,
+                            "reject Dolby Vision codec: %s mime=%s "
+                                    + "requiredProfile=%d requiredLevel=%d",
+                            codecInfo.getName(),
+                            codecMimeType,
+                            profile,
+                            level));
+                    continue;
                 }
+
+                candidateCodecList.add(candidate);
+                Log.i(TAG, String.format(
+                        Locale.US,
+                        "candidate codec: %s mime=%s rank=%d",
+                        codecInfo.getName(), codecMimeType, candidate.mRank));
+                candidate.dumpProfileLevels(codecMimeType);
             }
 
             if (candidateCodecList.isEmpty()) {

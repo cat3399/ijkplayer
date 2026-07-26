@@ -3874,7 +3874,8 @@ static VideoState *stream_open(FFPlayer *ffp, const char *filename, AVInputForma
 
     if (ffp->async_init_decoder && !ffp->video_disable && ffp->video_mime_type && strlen(ffp->video_mime_type) > 0
                     && ffp->mediacodec_default_name && strlen(ffp->mediacodec_default_name) > 0) {
-        if (ffp->mediacodec_all_videos || ffp->mediacodec_avc || ffp->mediacodec_hevc || ffp->mediacodec_mpeg2) {
+        if (ffp->mediacodec_all_videos || ffp->mediacodec_avc ||
+            ffp->mediacodec_hevc || ffp->mediacodec_mpeg2) {
             decoder_init(&is->viddec, NULL, &is->videoq, is->continue_read_thread);
             ffp->node_vdec = ffpipeline_init_video_decoder(ffp->pipeline, ffp);
         }
@@ -4957,6 +4958,22 @@ void ffp_set_subtitle_codec_info(FFPlayer *ffp, const char *module, const char *
     av_log(ffp, AV_LOG_INFO, "SubtitleCodec: %s\n", ffp->subtitle_codec_info);
 }
 
+void ffp_set_dolby_vision_state(FFPlayer *ffp, int state)
+{
+    if (!ffp || ffp->dolby_vision_state == state)
+        return;
+
+    ffp->dolby_vision_state = state;
+    av_log(ffp, AV_LOG_INFO,
+           "DolbyVision: state=%d profile=%d level=%d flags=0x%x bl_compatibility_id=%d\n",
+           state,
+           ffp->dolby_vision_profile,
+           ffp->dolby_vision_level,
+           ffp->dolby_vision_flags,
+           ffp->dolby_vision_bl_compatibility_id);
+    ffp_notify_msg2(ffp, FFP_MSG_DOLBY_VISION_STATE_CHANGED, state);
+}
+
 void ffp_set_playback_rate(FFPlayer *ffp, float rate)
 {
     if (!ffp)
@@ -5116,6 +5133,16 @@ int64_t ffp_get_property_int64(FFPlayer *ffp, int id, int64_t default_value)
             return ffp->stat.vdec_type;
         case FFP_PROP_INT64_AUDIO_DECODER:
             return FFP_PROPV_DECODER_AVCODEC;
+        case FFP_PROP_INT64_DOLBY_VISION_PROFILE:
+            return ffp ? ffp->dolby_vision_profile : default_value;
+        case FFP_PROP_INT64_DOLBY_VISION_LEVEL:
+            return ffp ? ffp->dolby_vision_level : default_value;
+        case FFP_PROP_INT64_DOLBY_VISION_FLAGS:
+            return ffp ? ffp->dolby_vision_flags : default_value;
+        case FFP_PROP_INT64_DOLBY_VISION_STATE:
+            return ffp ? ffp->dolby_vision_state : default_value;
+        case FFP_PROP_INT64_DOLBY_VISION_BL_COMPATIBILITY_ID:
+            return ffp ? ffp->dolby_vision_bl_compatibility_id : default_value;
 
         case FFP_PROP_INT64_VIDEO_CACHED_DURATION:
             if (!ffp)

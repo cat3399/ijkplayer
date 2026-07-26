@@ -141,16 +141,18 @@ enum media_info_type {
     MEDIA_INFO_COMPONENT_OPEN         = 10007,
     MEDIA_INFO_VIDEO_SEEK_RENDERING_START = 10008,
     MEDIA_INFO_AUDIO_SEEK_RENDERING_START = 10009,
+    MEDIA_INFO_DOLBY_VISION_STATE_CHANGED = 10010,
 
     MEDIA_INFO_MEDIA_ACCURATE_SEEK_COMPLETE = 10100,
 };
 
 typedef struct ijkmp_mediacodecinfo_context
 {
-    char mime_type[128];    //< in
-    int  profile;           //< in
-    int  level;             //< in
-    char codec_name[128];   //< out
+    char mime_type[128];        //< in: canonical requested MIME
+    int  profile;               //< in
+    int  level;                 //< in
+    char codec_name[128];       //< out
+    char codec_mime_type[128];  //< MIME used to configure MediaCodec
 } ijkmp_mediacodecinfo_context;
 
 #endif

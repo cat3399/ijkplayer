@@ -53,6 +53,9 @@ typedef enum sdl_amedia_status_t {
 #define SDL_AMIME_VIDEO_VP9         "video/x-vnd.on2.vp9"   //- VP9 video (i.e. video in .webm)
 #define SDL_AMIME_VIDEO_AVC         "video/avc"             //- H.264/AVC video
 #define SDL_AMIME_VIDEO_HEVC        "video/hevc"            //- H.265/HEVC video
+#define SDL_AMIME_VIDEO_DOLBY_VISION "video/dolby-vision"   //- Dolby Vision video
+#define SDL_AMIME_VIDEO_HEVCDV      "video/hevcdv"          //- Microsoft Dolby Vision alias
+#define SDL_AMIME_VIDEO_DV_HEVC     "video/dv_hevc"         //- Realtek Dolby Vision alias
 #define SDL_AMIME_VIDEO_MPEG2VIDEO  "video/mpeg2"           //- MPEG2 video
 #define SDL_AMIME_VIDEO_MPEG4       "video/mp4v-es"         //- MPEG4 video
 #define SDL_AMIME_VIDEO_H263        "video/3gpp"            //- H.263 video
@@ -217,4 +220,3 @@ const char *SDL_AMediaCodec_getColorFormatName(int colorFormat);
 #define AMCTRACE(...)
 
 #endif
-

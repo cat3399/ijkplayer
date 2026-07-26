@@ -50,6 +50,7 @@ import java.util.regex.Pattern;
 
 import tv.danmaku.ijk.media.player.AndroidMediaPlayer;
 import tv.danmaku.ijk.media.player.IMediaPlayer;
+import tv.danmaku.ijk.media.player.IjkDolbyVision;
 import tv.danmaku.ijk.media.player.IjkMediaPlayer;
 import tv.danmaku.ijk.media.player.IjkTimedText;
 import tv.danmaku.ijk.media.player.TextureMediaPlayer;
@@ -528,6 +529,26 @@ public class IjkVideoView extends FrameLayout implements MediaController.MediaPl
                             break;
                         case IMediaPlayer.MEDIA_INFO_AUDIO_RENDERING_START:
                             Log.d(TAG, "MEDIA_INFO_AUDIO_RENDERING_START:");
+                            break;
+                        case IMediaPlayer.MEDIA_INFO_DOLBY_VISION_STATE_CHANGED:
+                            if (mp instanceof IjkMediaPlayer) {
+                                IjkMediaPlayer ijkPlayer = (IjkMediaPlayer) mp;
+                                Log.i(TAG, String.format(
+                                        Locale.US,
+                                        "DolbyVision state=%s codec=%s profile=%d "
+                                                + "level=%d flags=0x%x "
+                                                + "blCompatibilityId=%d display=%b",
+                                        IjkDolbyVision.stateName(arg2),
+                                        IjkDolbyVision.codecString(
+                                                ijkPlayer.getDolbyVisionProfile(),
+                                                ijkPlayer.getDolbyVisionLevel()),
+                                        ijkPlayer.getDolbyVisionProfile(),
+                                        ijkPlayer.getDolbyVisionLevel(),
+                                        ijkPlayer.getDolbyVisionFlags(),
+                                        ijkPlayer.getDolbyVisionBlCompatibilityId(),
+                                        IjkDolbyVision.isDisplaySupported(
+                                                getContext())));
+                            }
                             break;
                     }
                     return true;
@@ -1049,6 +1070,8 @@ public class IjkVideoView extends FrameLayout implements MediaController.MediaPl
                     }
                     if (mSettings.getUsingMediaCodec()) {
                         ijkMediaPlayer.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "mediacodec", 1);
+                        ijkMediaPlayer.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "mediacodec-hevc", 1);
+                        ijkMediaPlayer.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "mediacodec-dolby-vision", 1);
                         if (mSettings.getUsingMediaCodecAutoRotate()) {
                             ijkMediaPlayer.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "mediacodec-auto-rotate", 1);
                         } else {
@@ -1061,6 +1084,8 @@ public class IjkVideoView extends FrameLayout implements MediaController.MediaPl
                         }
                     } else {
                         ijkMediaPlayer.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "mediacodec", 0);
+                        ijkMediaPlayer.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "mediacodec-hevc", 0);
+                        ijkMediaPlayer.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "mediacodec-dolby-vision", 0);
                     }
 
                     if (mSettings.getUsingOpenSLES()) {

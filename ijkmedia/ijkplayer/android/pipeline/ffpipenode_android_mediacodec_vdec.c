@@ -22,6 +22,8 @@
  */
 
 #include "ffpipenode_android_mediacodec_vdec.h"
+#include <strings.h>
+
 #include "ijksdl/android/ijksdl_android_jni.h"
 #include "ijksdl/android/ijksdl_codec_android_mediaformat_java.h"
 #include "ijksdl/android/ijksdl_codec_android_mediacodec_java.h"
@@ -35,6 +37,7 @@
 #include "hevc_nal.h"
 #include "mpeg4_esds.h"
 #include "ffpipeline_android.h"
+#include "ijk_dolby_vision.h"
 
 #define AMC_USE_AVBITSTREAM_FILTER 0
 #ifndef AMCTRACE
@@ -79,6 +82,10 @@ typedef struct IJKFF_Pipenode_Opaque {
 
     AVCodecContext           *avctx; // not own
     AVCodecParameters        *codecpar;
+    IJKDolbyVisionConfig      dovi;
+    bool                      is_dolby_vision;
+    bool                      using_dolby_vision_codec;
+    bool                      using_base_layer_fallback;
 #if AMC_USE_AVBITSTREAM_FILTER
     AVBitStreamFilterContext *bsfc;  // own
 #endif
@@ -121,6 +128,218 @@ typedef struct IJKFF_Pipenode_Opaque {
     SDL_SpeedSampler          sampler;
     volatile bool             abort;
 } IJKFF_Pipenode_Opaque;
+
+static bool is_supported_h264_profile(int profile)
+{
+    switch (profile) {
+        case FF_PROFILE_H264_BASELINE:
+        case FF_PROFILE_H264_CONSTRAINED_BASELINE:
+        case FF_PROFILE_H264_MAIN:
+        case FF_PROFILE_H264_EXTENDED:
+        case FF_PROFILE_H264_HIGH:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void set_hevc_base_layer_context(IJKFF_Pipenode_Opaque *opaque)
+{
+    strcpy(opaque->mcc.mime_type, SDL_AMIME_VIDEO_HEVC);
+    strcpy(opaque->mcc.codec_mime_type, SDL_AMIME_VIDEO_HEVC);
+    opaque->mcc.profile = opaque->codecpar->profile;
+    opaque->mcc.level = opaque->codecpar->level;
+    opaque->using_dolby_vision_codec = false;
+    opaque->using_base_layer_fallback = true;
+}
+
+static void resolve_codec_mime_type(IJKFF_Pipenode_Opaque *opaque)
+{
+    ijkmp_mediacodecinfo_context *mcc = &opaque->mcc;
+
+    strcpy(mcc->codec_mime_type, mcc->mime_type);
+    if (!opaque->using_dolby_vision_codec)
+        return;
+
+    /*
+     * A small number of platform decoders expose Dolby Vision through a
+     * vendor MIME alias. Keep this list aligned with AndroidX Media3.
+     */
+    if (!strcasecmp(mcc->codec_name, "OMX.MS.HEVCDV.Decoder")) {
+        strcpy(mcc->codec_mime_type, SDL_AMIME_VIDEO_HEVCDV);
+    } else if (!strcasecmp(mcc->codec_name, "OMX.RTK.video.decoder") ||
+               !strcasecmp(mcc->codec_name, "OMX.realtek.video.decoder.tunneled")) {
+        strcpy(mcc->codec_mime_type, SDL_AMIME_VIDEO_DV_HEVC);
+    }
+}
+
+static int configure_mediacodec_context(IJKFF_Pipenode_Opaque *opaque)
+{
+    FFPlayer *ffp = opaque->ffp;
+    int dovi_result;
+
+    opaque->mcc.mime_type[0] = '\0';
+    opaque->mcc.codec_mime_type[0] = '\0';
+    opaque->mcc.profile = 0;
+    opaque->mcc.level = 0;
+    opaque->is_dolby_vision = false;
+    opaque->using_dolby_vision_codec = false;
+    opaque->using_base_layer_fallback = false;
+    memset(&opaque->dovi, 0, sizeof(opaque->dovi));
+
+    switch (opaque->codecpar->codec_id) {
+        case AV_CODEC_ID_H264:
+            if (!ffp->mediacodec_avc && !ffp->mediacodec_all_videos) {
+                ALOGE("%s: MediaCodec AVC/H264 is disabled\n", __func__);
+                return -1;
+            }
+            if (!is_supported_h264_profile(opaque->codecpar->profile)) {
+                ALOGW("%s: unsupported H264 profile %d\n",
+                      __func__, opaque->codecpar->profile);
+                return -1;
+            }
+            strcpy(opaque->mcc.mime_type, SDL_AMIME_VIDEO_AVC);
+            opaque->mcc.profile = opaque->codecpar->profile;
+            opaque->mcc.level = opaque->codecpar->level;
+            break;
+
+        case AV_CODEC_ID_HEVC:
+            if (!ffp->mediacodec_hevc &&
+                !ffp->mediacodec_all_videos) {
+                ALOGE("%s: MediaCodec HEVC is disabled\n", __func__);
+                return -1;
+            }
+
+            dovi_result =
+                ijk_dovi_config_from_codecpar(opaque->codecpar, &opaque->dovi);
+            if (dovi_result < 0) {
+                ALOGE("%s: malformed Dolby Vision configuration\n", __func__);
+                ffp_set_dolby_vision_state(ffp, FFP_PROPV_DOLBY_VISION_ERROR);
+                return -1;
+            }
+
+            if (dovi_result == 0) {
+                strcpy(opaque->mcc.mime_type, SDL_AMIME_VIDEO_HEVC);
+                opaque->mcc.profile = opaque->codecpar->profile;
+                opaque->mcc.level = opaque->codecpar->level;
+                break;
+            }
+
+            opaque->is_dolby_vision = true;
+            ffp->dolby_vision_profile = opaque->dovi.profile;
+            ffp->dolby_vision_level = opaque->dovi.level;
+            ffp->dolby_vision_flags = opaque->dovi.flags;
+            ffp->dolby_vision_bl_compatibility_id =
+                opaque->dovi.bl_compatibility_id;
+            ffp->dolby_vision_bl_compatible =
+                opaque->dovi.base_layer_compatible ? 1 : 0;
+            ffp_set_dolby_vision_state(ffp, FFP_PROPV_DOLBY_VISION_DETECTED);
+
+            ALOGI("%s: Dolby Vision %s, version=%d.%d flags=0x%x "
+                  "bl_compatibility_id=%d\n",
+                  __func__,
+                  opaque->dovi.codecs,
+                  opaque->dovi.version_major,
+                  opaque->dovi.version_minor,
+                  opaque->dovi.flags,
+                  opaque->dovi.bl_compatibility_id);
+
+            if (!opaque->dovi.supported_hevc_profile ||
+                opaque->dovi.android_profile == 0 ||
+                opaque->dovi.android_level == 0) {
+                ALOGW("%s: Dolby Vision profile %d level %d is outside "
+                      "the supported HEVC Profile 5/8 scope\n",
+                      __func__, opaque->dovi.profile, opaque->dovi.level);
+                ffp_set_dolby_vision_state(
+                    ffp, FFP_PROPV_DOLBY_VISION_UNSUPPORTED);
+                return -1;
+            }
+
+            if (ffp->mediacodec_dolby_vision &&
+                SDL_Android_GetApiLevel() >= 24) {
+                strcpy(opaque->mcc.mime_type,
+                       SDL_AMIME_VIDEO_DOLBY_VISION);
+                opaque->mcc.profile = opaque->dovi.android_profile;
+                opaque->mcc.level = opaque->dovi.android_level;
+                opaque->using_dolby_vision_codec = true;
+            } else if (opaque->dovi.base_layer_compatible &&
+                       (ffp->mediacodec_hevc ||
+                        ffp->mediacodec_all_videos)) {
+                ALOGW("%s: Dolby Vision codec disabled or unavailable on "
+                      "API %d; using compatible HEVC base layer\n",
+                      __func__, SDL_Android_GetApiLevel());
+                set_hevc_base_layer_context(opaque);
+            } else {
+                ffp_set_dolby_vision_state(
+                    ffp, FFP_PROPV_DOLBY_VISION_UNSUPPORTED);
+                return -1;
+            }
+            break;
+
+        case AV_CODEC_ID_MPEG2VIDEO:
+            if (!ffp->mediacodec_mpeg2 && !ffp->mediacodec_all_videos)
+                return -1;
+            strcpy(opaque->mcc.mime_type, SDL_AMIME_VIDEO_MPEG2VIDEO);
+            opaque->mcc.profile = opaque->codecpar->profile;
+            opaque->mcc.level = opaque->codecpar->level;
+            break;
+
+        case AV_CODEC_ID_MPEG4:
+            if (!ffp->mediacodec_mpeg4 && !ffp->mediacodec_all_videos)
+                return -1;
+            if ((opaque->codecpar->codec_tag & 0x0000FFFF) == 0x00005844)
+                return -1;
+            strcpy(opaque->mcc.mime_type, SDL_AMIME_VIDEO_MPEG4);
+            opaque->mcc.profile =
+                opaque->codecpar->profile >= 0 ? opaque->codecpar->profile : 0;
+            opaque->mcc.level =
+                opaque->codecpar->level >= 0 ? opaque->codecpar->level : 1;
+            break;
+
+        default:
+            ALOGE("%s: unsupported codec id %d\n",
+                  __func__, opaque->codecpar->codec_id);
+            return -1;
+    }
+
+    if (opaque->mcc.codec_mime_type[0] == '\0')
+        strcpy(opaque->mcc.codec_mime_type, opaque->mcc.mime_type);
+    return 0;
+}
+
+static int select_mediacodec_with_dolby_fallback(
+    IJKFF_Pipenode_Opaque *opaque)
+{
+    FFPlayer *ffp = opaque->ffp;
+
+    opaque->mcc.codec_name[0] = '\0';
+    if (ffpipeline_select_mediacodec_l(opaque->pipeline, &opaque->mcc) &&
+        opaque->mcc.codec_name[0]) {
+        resolve_codec_mime_type(opaque);
+        return 0;
+    }
+
+    if (opaque->using_dolby_vision_codec &&
+        opaque->dovi.base_layer_compatible) {
+        ALOGW("%s: no compatible Dolby Vision decoder for %s; "
+              "trying HEVC base layer\n",
+              __func__, opaque->dovi.codecs);
+        set_hevc_base_layer_context(opaque);
+        opaque->mcc.codec_name[0] = '\0';
+        if (ffpipeline_select_mediacodec_l(
+                opaque->pipeline, &opaque->mcc) &&
+            opaque->mcc.codec_name[0]) {
+            resolve_codec_mime_type(opaque);
+            return 0;
+        }
+    }
+
+    if (opaque->is_dolby_vision) {
+        ffp_set_dolby_vision_state(
+            ffp, FFP_PROPV_DOLBY_VISION_UNSUPPORTED);
+    }
+    return -1;
+}
 
 static SDL_AMediaCodec *create_codec_l(JNIEnv *env, IJKFF_Pipenode *node)
 {
@@ -175,11 +394,36 @@ static int recreate_format_l(JNIEnv *env, IJKFF_Pipenode *node)
 {
     IJKFF_Pipenode_Opaque *opaque         = node->opaque;
     FFPlayer              *ffp            = opaque->ffp;
+    const char            *codec_mime_type = opaque->mcc.codec_mime_type[0]
+                                               ? opaque->mcc.codec_mime_type
+                                               : opaque->mcc.mime_type;
     int                    rotate_degrees = 0;
 
-    ALOGI("AMediaFormat: %s, %dx%d\n", opaque->mcc.mime_type, opaque->codecpar->width, opaque->codecpar->height);
+    ALOGI("AMediaFormat: requested=%s codec=%s profile=%d level=%d, %dx%d\n",
+          opaque->mcc.mime_type,
+          codec_mime_type,
+          opaque->mcc.profile,
+          opaque->mcc.level,
+          opaque->codecpar->width,
+          opaque->codecpar->height);
     SDL_AMediaFormat_deleteP(&opaque->output_aformat);
-    opaque->input_aformat = SDL_AMediaFormatJava_createVideoFormat(env, opaque->mcc.mime_type, opaque->codecpar->width, opaque->codecpar->height);
+    opaque->input_aformat = SDL_AMediaFormatJava_createVideoFormat(
+        env,
+        codec_mime_type,
+        opaque->codecpar->width,
+        opaque->codecpar->height);
+    if (!opaque->input_aformat)
+        goto fail;
+
+    if (opaque->using_dolby_vision_codec) {
+        /*
+         * Some Dolby Vision decoders reject an otherwise valid format unless
+         * the Android DolbyVisionProfile* value is provided explicitly.
+         */
+        SDL_AMediaFormat_setInt32(
+            opaque->input_aformat, "profile", opaque->mcc.profile);
+    }
+
     if (opaque->codecpar->extradata && opaque->codecpar->extradata_size > 0) {
         if ((opaque->codecpar->codec_id == AV_CODEC_ID_H264 && opaque->codecpar->extradata[0] == 1)
             || (opaque->codecpar->codec_id == AV_CODEC_ID_HEVC && opaque->codecpar->extradata_size > 3
@@ -1718,99 +1962,16 @@ int ffpipenode_config_from_android_mediacodec(FFPlayer *ffp, IJKFF_Pipeline *pip
     if (ret)
         goto fail;
 
-    switch (opaque->codecpar->codec_id) {
-    case AV_CODEC_ID_H264:
-        if (!ffp->mediacodec_avc && !ffp->mediacodec_all_videos) {
-            ALOGE("%s: MediaCodec: AVC/H264 is disabled. codec_id:%d \n", __func__, opaque->codecpar->codec_id);
-            goto fail;
-        }
-        switch (opaque->codecpar->profile) {
-            case FF_PROFILE_H264_BASELINE:
-                ALOGI("%s: MediaCodec: H264_BASELINE: enabled\n", __func__);
-                break;
-            case FF_PROFILE_H264_CONSTRAINED_BASELINE:
-                ALOGI("%s: MediaCodec: H264_CONSTRAINED_BASELINE: enabled\n", __func__);
-                break;
-            case FF_PROFILE_H264_MAIN:
-                ALOGI("%s: MediaCodec: H264_MAIN: enabled\n", __func__);
-                break;
-            case FF_PROFILE_H264_EXTENDED:
-                ALOGI("%s: MediaCodec: H264_EXTENDED: enabled\n", __func__);
-                break;
-            case FF_PROFILE_H264_HIGH:
-                ALOGI("%s: MediaCodec: H264_HIGH: enabled\n", __func__);
-                break;
-            case FF_PROFILE_H264_HIGH_10:
-                ALOGW("%s: MediaCodec: H264_HIGH_10: disabled\n", __func__);
-                goto fail;
-            case FF_PROFILE_H264_HIGH_10_INTRA:
-                ALOGW("%s: MediaCodec: H264_HIGH_10_INTRA: disabled\n", __func__);
-                goto fail;
-            case FF_PROFILE_H264_HIGH_422:
-                ALOGW("%s: MediaCodec: H264_HIGH_10_422: disabled\n", __func__);
-                goto fail;
-            case FF_PROFILE_H264_HIGH_422_INTRA:
-                ALOGW("%s: MediaCodec: H264_HIGH_10_INTRA: disabled\n", __func__);
-                goto fail;
-            case FF_PROFILE_H264_HIGH_444:
-                ALOGW("%s: MediaCodec: H264_HIGH_10_444: disabled\n", __func__);
-                goto fail;
-            case FF_PROFILE_H264_HIGH_444_PREDICTIVE:
-                ALOGW("%s: MediaCodec: H264_HIGH_444_PREDICTIVE: disabled\n", __func__);
-                goto fail;
-            case FF_PROFILE_H264_HIGH_444_INTRA:
-                ALOGW("%s: MediaCodec: H264_HIGH_444_INTRA: disabled\n", __func__);
-                goto fail;
-            case FF_PROFILE_H264_CAVLC_444:
-                ALOGW("%s: MediaCodec: H264_CAVLC_444: disabled\n", __func__);
-                goto fail;
-            default:
-                ALOGW("%s: MediaCodec: (%d) unknown profile: disabled\n", __func__, opaque->codecpar->profile);
-                goto fail;
-        }
-        strcpy(opaque->mcc.mime_type, SDL_AMIME_VIDEO_AVC);
-        opaque->mcc.profile = opaque->codecpar->profile;
-        opaque->mcc.level   = opaque->codecpar->level;
-        break;
-    case AV_CODEC_ID_HEVC:
-        if (!ffp->mediacodec_hevc && !ffp->mediacodec_all_videos) {
-            ALOGE("%s: MediaCodec/HEVC is disabled. codec_id:%d \n", __func__, opaque->codecpar->codec_id);
-            goto fail;
-        }
-        strcpy(opaque->mcc.mime_type, SDL_AMIME_VIDEO_HEVC);
-        opaque->mcc.profile = opaque->codecpar->profile;
-        opaque->mcc.level   = opaque->codecpar->level;
-        break;
-    case AV_CODEC_ID_MPEG2VIDEO:
-        if (!ffp->mediacodec_mpeg2 && !ffp->mediacodec_all_videos) {
-            ALOGE("%s: MediaCodec/MPEG2VIDEO is disabled. codec_id:%d \n", __func__, opaque->codecpar->codec_id);
-            goto fail;
-        }
-        strcpy(opaque->mcc.mime_type, SDL_AMIME_VIDEO_MPEG2VIDEO);
-        opaque->mcc.profile = opaque->codecpar->profile;
-        opaque->mcc.level   = opaque->codecpar->level;
-        break;
-    case AV_CODEC_ID_MPEG4:
-        if (!ffp->mediacodec_mpeg4 && !ffp->mediacodec_all_videos) {
-            ALOGE("%s: MediaCodec/MPEG4 is disabled. codec_id:%d \n", __func__, opaque->codecpar->codec_id);
-            goto fail;
-        }
-        if ((opaque->codecpar->codec_tag & 0x0000FFFF) == 0x00005844) {
-            ALOGE("%s: divx is not supported \n", __func__);
-            goto fail;
-        }
-        strcpy(opaque->mcc.mime_type, SDL_AMIME_VIDEO_MPEG4);
-        opaque->mcc.profile = opaque->codecpar->profile >= 0 ? opaque->codecpar->profile : 0;
-        opaque->mcc.level   = opaque->codecpar->level >= 0 ? opaque->codecpar->level : 1;
-        break;
-
-    default:
-        ALOGE("%s:create: not H264 or H265/HEVC, codec_id:%d \n", __func__, opaque->codecpar->codec_id);
+    if (configure_mediacodec_context(opaque) < 0)
         goto fail;
-    }
 
-    if (strcmp(opaque->mcc.mime_type, ffp->video_mime_type)) {
-        ALOGW("amc: video_mime_type error opaque->mcc.mime_type = %s\n", opaque->mcc.mime_type);
+    resolve_codec_mime_type(opaque);
+    if (strcmp(opaque->mcc.mime_type, ffp->video_mime_type) &&
+        strcmp(opaque->mcc.codec_mime_type, ffp->video_mime_type)) {
+        ALOGW("amc: video_mime_type mismatch requested=%s codec=%s expected=%s\n",
+              opaque->mcc.mime_type,
+              opaque->mcc.codec_mime_type,
+              ffp->video_mime_type);
         goto fail;
     }
 
@@ -1823,10 +1984,21 @@ int ffpipenode_config_from_android_mediacodec(FFPlayer *ffp, IJKFF_Pipeline *pip
     jsurface = ffpipeline_get_surface_as_global_ref(env, pipeline);
     ret = configure_codec_l(env, node, jsurface);
     J4A_DeleteGlobalRef__p(env, &jsurface);
-    if (ret != 0)
+    if (ret != 0) {
+        if (opaque->is_dolby_vision)
+            ffp_set_dolby_vision_state(
+                ffp, FFP_PROPV_DOLBY_VISION_ERROR);
         goto fail;
+    }
 
     ffp_set_video_codec_info(ffp, MEDIACODEC_MODULE_NAME, opaque->mcc.codec_name);
+    if (opaque->is_dolby_vision) {
+        ffp_set_dolby_vision_state(
+            ffp,
+            opaque->using_dolby_vision_codec
+                ? FFP_PROPV_DOLBY_VISION_HARDWARE
+                : FFP_PROPV_DOLBY_VISION_BASE_LAYER_FALLBACK);
+    }
 
     opaque->off_buf_out = 0;
     if (opaque->n_buf_out) {
@@ -1952,96 +2124,8 @@ IJKFF_Pipenode *ffpipenode_create_video_decoder_from_android_mediacodec(FFPlayer
     if (ret)
         goto fail;
 
-    switch (opaque->codecpar->codec_id) {
-    case AV_CODEC_ID_H264:
-        if (!ffp->mediacodec_avc && !ffp->mediacodec_all_videos) {
-            ALOGE("%s: MediaCodec: AVC/H264 is disabled. codec_id:%d \n", __func__, opaque->codecpar->codec_id);
-            goto fail;
-        }
-        switch (opaque->codecpar->profile) {
-            case FF_PROFILE_H264_BASELINE:
-                ALOGI("%s: MediaCodec: H264_BASELINE: enabled\n", __func__);
-                break;
-            case FF_PROFILE_H264_CONSTRAINED_BASELINE:
-                ALOGI("%s: MediaCodec: H264_CONSTRAINED_BASELINE: enabled\n", __func__);
-                break;
-            case FF_PROFILE_H264_MAIN:
-                ALOGI("%s: MediaCodec: H264_MAIN: enabled\n", __func__);
-                break;
-            case FF_PROFILE_H264_EXTENDED:
-                ALOGI("%s: MediaCodec: H264_EXTENDED: enabled\n", __func__);
-                break;
-            case FF_PROFILE_H264_HIGH:
-                ALOGI("%s: MediaCodec: H264_HIGH: enabled\n", __func__);
-                break;
-            case FF_PROFILE_H264_HIGH_10:
-                ALOGW("%s: MediaCodec: H264_HIGH_10: disabled\n", __func__);
-                goto fail;
-            case FF_PROFILE_H264_HIGH_10_INTRA:
-                ALOGW("%s: MediaCodec: H264_HIGH_10_INTRA: disabled\n", __func__);
-                goto fail;
-            case FF_PROFILE_H264_HIGH_422:
-                ALOGW("%s: MediaCodec: H264_HIGH_10_422: disabled\n", __func__);
-                goto fail;
-            case FF_PROFILE_H264_HIGH_422_INTRA:
-                ALOGW("%s: MediaCodec: H264_HIGH_10_INTRA: disabled\n", __func__);
-                goto fail;
-            case FF_PROFILE_H264_HIGH_444:
-                ALOGW("%s: MediaCodec: H264_HIGH_10_444: disabled\n", __func__);
-                goto fail;
-            case FF_PROFILE_H264_HIGH_444_PREDICTIVE:
-                ALOGW("%s: MediaCodec: H264_HIGH_444_PREDICTIVE: disabled\n", __func__);
-                goto fail;
-            case FF_PROFILE_H264_HIGH_444_INTRA:
-                ALOGW("%s: MediaCodec: H264_HIGH_444_INTRA: disabled\n", __func__);
-                goto fail;
-            case FF_PROFILE_H264_CAVLC_444:
-                ALOGW("%s: MediaCodec: H264_CAVLC_444: disabled\n", __func__);
-                goto fail;
-            default:
-                ALOGW("%s: MediaCodec: (%d) unknown profile: disabled\n", __func__, opaque->codecpar->profile);
-                goto fail;
-        }
-        strcpy(opaque->mcc.mime_type, SDL_AMIME_VIDEO_AVC);
-        opaque->mcc.profile = opaque->codecpar->profile;
-        opaque->mcc.level   = opaque->codecpar->level;
-        break;
-    case AV_CODEC_ID_HEVC:
-        if (!ffp->mediacodec_hevc && !ffp->mediacodec_all_videos) {
-            ALOGE("%s: MediaCodec/HEVC is disabled. codec_id:%d \n", __func__, opaque->codecpar->codec_id);
-            goto fail;
-        }
-        strcpy(opaque->mcc.mime_type, SDL_AMIME_VIDEO_HEVC);
-        opaque->mcc.profile = opaque->codecpar->profile;
-        opaque->mcc.level   = opaque->codecpar->level;
-        break;
-    case AV_CODEC_ID_MPEG2VIDEO:
-        if (!ffp->mediacodec_mpeg2 && !ffp->mediacodec_all_videos) {
-            ALOGE("%s: MediaCodec/MPEG2VIDEO is disabled. codec_id:%d \n", __func__, opaque->codecpar->codec_id);
-            goto fail;
-        }
-        strcpy(opaque->mcc.mime_type, SDL_AMIME_VIDEO_MPEG2VIDEO);
-        opaque->mcc.profile = opaque->codecpar->profile;
-        opaque->mcc.level   = opaque->codecpar->level;
-        break;
-    case AV_CODEC_ID_MPEG4:
-        if (!ffp->mediacodec_mpeg4 && !ffp->mediacodec_all_videos) {
-            ALOGE("%s: MediaCodec/MPEG4 is disabled. codec_id:%d \n", __func__, opaque->codecpar->codec_id);
-            goto fail;
-        }
-        if ((opaque->codecpar->codec_tag & 0x0000FFFF) == 0x00005844) {
-            ALOGE("%s: divx is not supported \n", __func__);
-            goto fail;
-        }
-        strcpy(opaque->mcc.mime_type, SDL_AMIME_VIDEO_MPEG4);
-        opaque->mcc.profile = opaque->codecpar->profile >= 0 ? opaque->codecpar->profile : 0;
-        opaque->mcc.level   = opaque->codecpar->level >= 0 ? opaque->codecpar->level : 1;
-        break;
-
-    default:
-        ALOGE("%s:create: not H264 or H265/HEVC, codec_id:%d \n", __func__, opaque->codecpar->codec_id);
+    if (configure_mediacodec_context(opaque) < 0)
         goto fail;
-    }
 
     if (JNI_OK != SDL_JNI_SetupThreadEnv(&env)) {
         ALOGE("%s:create: SetupThreadEnv failed\n", __func__);
@@ -2060,24 +2144,35 @@ IJKFF_Pipenode *ffpipenode_create_video_decoder_from_android_mediacodec(FFPlayer
         goto fail;
     }
 
+    if (select_mediacodec_with_dolby_fallback(opaque) < 0) {
+        ALOGE("amc: no suitable codec\n");
+        goto fail;
+    }
+
     ret = recreate_format_l(env, node);
     if (ret) {
         ALOGE("amc: recreate_format_l failed\n");
         goto fail;
     }
 
-    if (!ffpipeline_select_mediacodec_l(pipeline, &opaque->mcc) || !opaque->mcc.codec_name[0]) {
-        ALOGE("amc: no suitable codec\n");
-        goto fail;
-    }
-
     jsurface = ffpipeline_get_surface_as_global_ref(env, pipeline);
     ret = reconfigure_codec_l(env, node, jsurface);
     J4A_DeleteGlobalRef__p(env, &jsurface);
-    if (ret != 0)
+    if (ret != 0) {
+        if (opaque->is_dolby_vision)
+            ffp_set_dolby_vision_state(
+                ffp, FFP_PROPV_DOLBY_VISION_ERROR);
         goto fail;
+    }
 
     ffp_set_video_codec_info(ffp, MEDIACODEC_MODULE_NAME, opaque->mcc.codec_name);
+    if (opaque->is_dolby_vision) {
+        ffp_set_dolby_vision_state(
+            ffp,
+            opaque->using_dolby_vision_codec
+                ? FFP_PROPV_DOLBY_VISION_HARDWARE
+                : FFP_PROPV_DOLBY_VISION_BASE_LAYER_FALLBACK);
+    }
 
     opaque->off_buf_out = 0;
     if (opaque->n_buf_out) {

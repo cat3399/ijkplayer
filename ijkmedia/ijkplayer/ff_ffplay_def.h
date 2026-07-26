@@ -179,6 +179,7 @@ typedef struct PacketQueue {
     int is_buffer_indicator;
 } PacketQueue;
 
+
 // #define VIDEO_PICTURE_QUEUE_SIZE 3
 #define VIDEO_PICTURE_QUEUE_SIZE_MIN        (3)
 #define VIDEO_PICTURE_QUEUE_SIZE_MAX        (16)
@@ -675,10 +676,18 @@ typedef struct FFPlayer {
     int mediacodec_all_videos;
     int mediacodec_avc;
     int mediacodec_hevc;
+    int mediacodec_dolby_vision;
     int mediacodec_mpeg2;
     int mediacodec_mpeg4;
     int mediacodec_handle_resolution_change;
     int mediacodec_auto_rotate;
+
+    int dolby_vision_profile;
+    int dolby_vision_level;
+    int dolby_vision_flags;
+    int dolby_vision_bl_compatibility_id;
+    int dolby_vision_bl_compatible;
+    int dolby_vision_state;
 
     int opensles;
     int soundtouch_enable;
@@ -817,9 +826,17 @@ inline static void ffp_reset_internal(FFPlayer *ffp)
     ffp->mediacodec_all_videos          = 0; // option
     ffp->mediacodec_avc                 = 0; // option
     ffp->mediacodec_hevc                = 0; // option
+    ffp->mediacodec_dolby_vision        = 1; // option; requires HEVC MediaCodec
     ffp->mediacodec_mpeg2               = 0; // option
     ffp->mediacodec_handle_resolution_change = 0; // option
     ffp->mediacodec_auto_rotate         = 0; // option
+
+    ffp->dolby_vision_profile           = 0;
+    ffp->dolby_vision_level             = 0;
+    ffp->dolby_vision_flags             = 0;
+    ffp->dolby_vision_bl_compatibility_id = 0;
+    ffp->dolby_vision_bl_compatible     = 0;
+    ffp->dolby_vision_state             = FFP_PROPV_DOLBY_VISION_NONE;
 
     ffp->opensles                       = 0; // option
     ffp->soundtouch_enable              = 0; // option
