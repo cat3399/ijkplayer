@@ -1095,6 +1095,8 @@ static int process_codec_control(
     bool surface_requested;
     bool same_surface;
     bool recreate;
+    bool decoder_had_input;
+    bool decoder_state_discarded = false;
     int ret = 0;
 
     ffpipeline_lock_surface(pipeline);
@@ -1123,6 +1125,7 @@ static int process_codec_control(
     recreate = action == AMC_RECOVERY_RECREATE ||
                opaque->aformat_need_recreate ||
                (surface_requested && !same_surface);
+    decoder_had_input = opaque->input_packet_count > 0;
     if (!recreate && action == AMC_RECOVERY_NONE)
         goto done;
 
@@ -1137,6 +1140,7 @@ static int process_codec_control(
             if (SDL_AMediaCodec_flush(opaque->acodec) != SDL_AMEDIA_OK)
                 recreate = true;
         }
+        decoder_state_discarded = decoder_had_input;
         opaque->input_packet_count = 0;
     }
 
@@ -1150,10 +1154,18 @@ static int process_codec_control(
         ret = reconfigure_codec_l(env, node, new_surface);
         if (ret < 0)
             goto unlock;
+        decoder_state_discarded = decoder_had_input;
         opaque->input_packet_count = 0;
     }
 
-    opaque->waiting_for_keyframe = true;
+    /*
+     * packet_queue_start() injects a flush packet before the first access
+     * unit.  That marker changes the queue serial, but it does not discard
+     * any MediaCodec reference state.  Only gate input after a flush or
+     * recreation that actually invalidated previously submitted buffers.
+     */
+    if (decoder_state_discarded)
+        opaque->waiting_for_keyframe = true;
 
 unlock:
     opaque->acodec_control_in_progress = false;
