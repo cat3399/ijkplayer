@@ -1,6 +1,7 @@
 package android.media;
 
 import java.nio.ByteBuffer;
+import android.os.Bundle;
 import android.view.Surface;
 
 @SimpleCClassName
@@ -22,9 +23,14 @@ public class MediaCodec {
     public final MediaFormat getOutputFormat();
 
     public ByteBuffer[] getInputBuffers();
+    @MinApi(21)
+    public ByteBuffer getInputBuffer(int index);
 
     public final int  dequeueInputBuffer(long timeoutUs);
     public final void queueInputBuffer(int index, int offset, int size, long presentationTimeUs, int flags);
+
+    @MinApi(23)
+    public final void setParameters(Bundle params);
 
     public final int  dequeueOutputBuffer(MediaCodec.BufferInfo info, long timeoutUs);
     public final void releaseOutputBuffer(int index, boolean render);

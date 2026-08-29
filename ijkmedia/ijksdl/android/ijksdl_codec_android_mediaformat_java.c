@@ -123,6 +123,24 @@ static void SDL_AMediaFormatJava_setInt32(SDL_AMediaFormat* aformat, const char*
     }
 }
 
+static void SDL_AMediaFormatJava_setFloat(SDL_AMediaFormat* aformat, const char* name, float value)
+{
+    JNIEnv *env = NULL;
+    if (JNI_OK != SDL_JNI_SetupThreadEnv(&env)) {
+        ALOGE("%s: SDL_JNI_SetupThreadEnv: failed", __func__);
+        return;
+    }
+
+    jobject android_media_format = getAndroidMediaFormat(env, aformat);
+    if (!android_media_format) {
+        ALOGE("%s: getAndroidMediaFormat: failed", __func__);
+        return;
+    }
+
+    J4AC_MediaFormat__setFloat__withCString(env, android_media_format, name, value);
+    J4A_ExceptionCheck__catchAll(env);
+}
+
 static void SDL_AMediaFormatJava_setBuffer(SDL_AMediaFormat* aformat, const char* name, void* data, size_t size)
 {
     int    ret  = -1;
@@ -162,6 +180,7 @@ static void setup_aformat(SDL_AMediaFormat *aformat, jobject android_media_forma
     aformat->func_delete    = SDL_AMediaFormatJava_delete;
     aformat->func_getInt32  = SDL_AMediaFormatJava_getInt32;
     aformat->func_setInt32  = SDL_AMediaFormatJava_setInt32;
+    aformat->func_setFloat  = SDL_AMediaFormatJava_setFloat;
     aformat->func_setBuffer = SDL_AMediaFormatJava_setBuffer;
 }
 
@@ -199,6 +218,5 @@ SDL_AMediaFormat *SDL_AMediaFormatJava_createVideoFormat(JNIEnv *env, const char
     }
 
     setup_aformat(aformat, android_media_format);
-    SDL_AMediaFormat_setInt32(aformat, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, 0);
     return aformat;
 }

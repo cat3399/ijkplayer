@@ -35,6 +35,10 @@ void J4AC_android_os_Bundle__putInt(JNIEnv *env, jobject thiz, jstring key, jint
 void J4AC_android_os_Bundle__putInt__catchAll(JNIEnv *env, jobject thiz, jstring key, jint value);
 void J4AC_android_os_Bundle__putInt__withCString(JNIEnv *env, jobject thiz, const char *key_cstr__, jint value);
 void J4AC_android_os_Bundle__putInt__withCString__catchAll(JNIEnv *env, jobject thiz, const char *key_cstr__, jint value);
+void J4AC_android_os_Bundle__putFloat(JNIEnv *env, jobject thiz, jstring key, jfloat value);
+void J4AC_android_os_Bundle__putFloat__catchAll(JNIEnv *env, jobject thiz, jstring key, jfloat value);
+void J4AC_android_os_Bundle__putFloat__withCString(JNIEnv *env, jobject thiz, const char *key_cstr__, jfloat value);
+void J4AC_android_os_Bundle__putFloat__withCString__catchAll(JNIEnv *env, jobject thiz, const char *key_cstr__, jfloat value);
 jstring J4AC_android_os_Bundle__getString(JNIEnv *env, jobject thiz, jstring key);
 jstring J4AC_android_os_Bundle__getString__catchAll(JNIEnv *env, jobject thiz, jstring key);
 jstring J4AC_android_os_Bundle__getString__asGlobalRef__catchAll(JNIEnv *env, jobject thiz, jstring key);
@@ -76,6 +80,10 @@ int J4A_loadClass__J4AC_android_os_Bundle(JNIEnv *env);
 #define J4AC_Bundle__putInt__catchAll J4AC_android_os_Bundle__putInt__catchAll
 #define J4AC_Bundle__putInt__withCString J4AC_android_os_Bundle__putInt__withCString
 #define J4AC_Bundle__putInt__withCString__catchAll J4AC_android_os_Bundle__putInt__withCString__catchAll
+#define J4AC_Bundle__putFloat J4AC_android_os_Bundle__putFloat
+#define J4AC_Bundle__putFloat__catchAll J4AC_android_os_Bundle__putFloat__catchAll
+#define J4AC_Bundle__putFloat__withCString J4AC_android_os_Bundle__putFloat__withCString
+#define J4AC_Bundle__putFloat__withCString__catchAll J4AC_android_os_Bundle__putFloat__withCString__catchAll
 #define J4AC_Bundle__getString J4AC_android_os_Bundle__getString
 #define J4AC_Bundle__getString__asCBuffer J4AC_android_os_Bundle__getString__asCBuffer
 #define J4AC_Bundle__getString__asCBuffer__catchAll J4AC_android_os_Bundle__getString__asCBuffer__catchAll

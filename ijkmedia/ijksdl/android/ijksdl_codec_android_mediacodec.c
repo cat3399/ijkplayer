@@ -70,8 +70,10 @@ sdl_amedia_status_t SDL_AMediaCodec_configure(
 {
     assert(acodec->func_configure);
     sdl_amedia_status_t ret = acodec->func_configure(acodec, aformat, surface, crypto, flags);
-    acodec->is_configured = true;
-    acodec->is_started    = false;
+    if (ret == SDL_AMEDIA_OK) {
+        acodec->is_configured = true;
+        acodec->is_started    = false;
+    }
     return ret;
 }
 
@@ -85,8 +87,10 @@ sdl_amedia_status_t SDL_AMediaCodec_configure_surface(
 {
     assert(acodec->func_configure_surface);
     sdl_amedia_status_t ret = acodec->func_configure_surface(env, acodec, aformat, android_surface, crypto, flags);
-    acodec->is_configured = true;
-    acodec->is_started    = false;
+    if (ret == SDL_AMEDIA_OK) {
+        acodec->is_configured = true;
+        acodec->is_started    = false;
+    }
     return ret;
 }
 
@@ -154,6 +158,14 @@ sdl_amedia_status_t SDL_AMediaCodec_flush(SDL_AMediaCodec* acodec)
     assert(acodec->func_flush);
     SDL_AMediaCodec_FakeFifo_flush(&acodec->common->fake_fifo);
     return acodec->func_flush(acodec);
+}
+
+sdl_amedia_status_t SDL_AMediaCodec_setParameterFloat(SDL_AMediaCodec* acodec, const char *key, float value)
+{
+    if (!acodec || !key || !acodec->func_setParameterFloat)
+        return SDL_AMEDIA_ERROR_UNSUPPORTED;
+
+    return acodec->func_setParameterFloat(acodec, key, value);
 }
 
 ssize_t SDL_AMediaCodec_writeInputData(SDL_AMediaCodec* acodec, size_t idx, const uint8_t *data, size_t size)

@@ -24,7 +24,10 @@
 
 #include "ijksdl_codec_android_mediacodec_java.h"
 #include <assert.h>
+#include <errno.h>
+#include <limits.h>
 #include "j4a/class/android/media/MediaCodec.h"
+#include "j4a/class/android/os/Bundle.h"
 #include "ijksdl_android_jni.h"
 #include "ijksdl_codec_android_mediacodec_internal.h"
 #include "ijksdl_codec_android_mediaformat_java.h"
@@ -38,9 +41,18 @@ typedef struct SDL_AMediaCodec_Opaque {
     jobject android_media_codec;
 
     jobject         output_buffer_info;
+    jobjectArray    legacy_input_buffers;
 
     bool            is_input_buffer_valid;
 } SDL_AMediaCodec_Opaque;
+
+static void SDL_AMediaCodecJava_clearInputBuffers(JNIEnv *env, SDL_AMediaCodec_Opaque *opaque)
+{
+    if (opaque && opaque->legacy_input_buffers) {
+        (*env)->DeleteGlobalRef(env, opaque->legacy_input_buffers);
+        opaque->legacy_input_buffers = NULL;
+    }
+}
 
 jobject SDL_AMediaCodecJava_getObject(JNIEnv *env, const SDL_AMediaCodec *thiz)
 {
@@ -92,6 +104,7 @@ static sdl_amedia_status_t SDL_AMediaCodecJava_delete(SDL_AMediaCodec* acodec)
         }
 
         SDL_JNI_DeleteGlobalRefP(env, &opaque->output_buffer_info);
+        SDL_AMediaCodecJava_clearInputBuffers(env, opaque);
         SDL_JNI_DeleteGlobalRefP(env, &opaque->android_media_codec);
     }
 
@@ -113,6 +126,7 @@ static sdl_amedia_status_t SDL_AMediaCodecJava_configure_surface(
     jobject android_media_format = SDL_AMediaFormatJava_getObject(env, aformat);
     jobject android_media_codec  = SDL_AMediaCodecJava_getObject(env, acodec);
     ALOGE("configure acodec:%p format:%p: surface:%p", android_media_codec, android_media_format, android_surface);
+    SDL_AMediaCodecJava_clearInputBuffers(env, opaque);
     J4AC_MediaCodec__configure(env, android_media_codec, android_media_format, android_surface, crypto, flags);
     if (J4A_ExceptionCheck__catchAll(env)) {
         return SDL_AMEDIA_ERROR_UNKNOWN;
@@ -134,6 +148,7 @@ static sdl_amedia_status_t SDL_AMediaCodecJava_start(SDL_AMediaCodec* acodec)
 
     SDL_AMediaCodec_Opaque *opaque = (SDL_AMediaCodec_Opaque *)acodec->opaque;
     jobject android_media_codec    = opaque->android_media_codec;
+    SDL_AMediaCodecJava_clearInputBuffers(env, opaque);
     J4AC_MediaCodec__start(env, android_media_codec);
     if (J4A_ExceptionCheck__catchAll(env)) {
         ALOGE("%s: start failed", __func__);
@@ -153,7 +168,10 @@ static sdl_amedia_status_t SDL_AMediaCodecJava_stop(SDL_AMediaCodec* acodec)
         return SDL_AMEDIA_ERROR_UNKNOWN;
     }
 
-    jobject android_media_codec = SDL_AMediaCodecJava_getObject(env, acodec);
+    SDL_AMediaCodec_Opaque *opaque = (SDL_AMediaCodec_Opaque *)acodec->opaque;
+    jobject android_media_codec = opaque->android_media_codec;
+    SDL_AMediaCodecJava_clearInputBuffers(env, opaque);
+    opaque->is_input_buffer_valid = false;
     J4AC_MediaCodec__stop(env, android_media_codec);
     if (J4A_ExceptionCheck__catchAll(env)) {
         ALOGE("%s: stop", __func__);
@@ -174,59 +192,109 @@ static sdl_amedia_status_t SDL_AMediaCodecJava_flush(SDL_AMediaCodec* acodec)
         return SDL_AMEDIA_ERROR_UNKNOWN;
     }
 
-    jobject android_media_codec = SDL_AMediaCodecJava_getObject(env, acodec);
+    SDL_AMediaCodec_Opaque *opaque = (SDL_AMediaCodec_Opaque *)acodec->opaque;
+    jobject android_media_codec = opaque->android_media_codec;
+    SDL_AMediaCodecJava_clearInputBuffers(env, opaque);
+    opaque->is_input_buffer_valid = false;
     J4AC_MediaCodec__flush(env, android_media_codec);
     if (J4A_ExceptionCheck__catchAll(env)) {
         ALOGE("%s: flush", __func__);
         return SDL_AMEDIA_ERROR_UNKNOWN;
     }
 
+    opaque->is_input_buffer_valid = true;
     acodec->object_serial = SDL_AMediaCodec_create_object_serial();
+    return SDL_AMEDIA_OK;
+}
+
+static sdl_amedia_status_t SDL_AMediaCodecJava_setParameterFloat(SDL_AMediaCodec* acodec, const char *key, float value)
+{
+    if (SDL_Android_GetApiLevel() < IJK_API_23_M)
+        return SDL_AMEDIA_ERROR_UNSUPPORTED;
+    if (!acodec || !key)
+        return SDL_AMEDIA_ERROR_INVALID_PARAMETER;
+
+    JNIEnv *env = NULL;
+    if (JNI_OK != SDL_JNI_SetupThreadEnv(&env)) {
+        ALOGE("%s: SetupThreadEnv failed", __func__);
+        return SDL_AMEDIA_ERROR_UNKNOWN;
+    }
+
+    SDL_AMediaCodec_Opaque *opaque = (SDL_AMediaCodec_Opaque *)acodec->opaque;
+    jobject params = J4AC_Bundle__Bundle__catchAll(env);
+    if (!params)
+        return SDL_AMEDIA_ERROR_UNKNOWN;
+
+    J4AC_Bundle__putFloat__withCString(env, params, key, value);
+    if (J4A_ExceptionCheck__catchAll(env)) {
+        SDL_JNI_DeleteLocalRefP(env, &params);
+        return SDL_AMEDIA_ERROR_UNKNOWN;
+    }
+
+    J4AC_MediaCodec__setParameters(env, opaque->android_media_codec, params);
+    SDL_JNI_DeleteLocalRefP(env, &params);
+    if (J4A_ExceptionCheck__catchAll(env))
+        return SDL_AMEDIA_ERROR_UNKNOWN;
+
     return SDL_AMEDIA_OK;
 }
 
 static ssize_t SDL_AMediaCodecJava_writeInputData(SDL_AMediaCodec* acodec, size_t idx, const uint8_t *data, size_t size)
 {
     AMCTRACE("%s", __func__);
-    ssize_t write_ret = -1;
-    jobject input_buffer_array = NULL;
     jobject input_buffer = NULL;
 
     JNIEnv *env = NULL;
     if (JNI_OK != SDL_JNI_SetupThreadEnv(&env)) {
         ALOGE("%s: SetupThreadEnv failed", __func__);
-        return -1;
+        return -EIO;
     }
 
     SDL_AMediaCodec_Opaque *opaque = (SDL_AMediaCodec_Opaque *)acodec->opaque;
-    input_buffer_array = J4AC_MediaCodec__getInputBuffers__catchAll(env, opaque->android_media_codec);
-    if (!input_buffer_array)
-        return -1;
+    if (!data && size)
+        return -EINVAL;
+    if (idx > INT_MAX || size > SSIZE_MAX)
+        return -EOVERFLOW;
 
-    int buffer_count = (*env)->GetArrayLength(env, input_buffer_array);
-    if (J4A_ExceptionCheck__catchAll(env) || idx < 0 || idx >= buffer_count) {
-        ALOGE("%s: idx(%d) < count(%d)\n", __func__, (int)idx, (int)buffer_count);
-        goto fail;
+    if (SDL_Android_GetApiLevel() >= IJK_API_21_LOLLIPOP) {
+        input_buffer = J4AC_MediaCodec__getInputBuffer__catchAll(env, opaque->android_media_codec, (jint)idx);
+    } else {
+        if (!opaque->legacy_input_buffers) {
+            opaque->legacy_input_buffers = J4AC_MediaCodec__getInputBuffers__asGlobalRef__catchAll(env, opaque->android_media_codec);
+            if (!opaque->legacy_input_buffers)
+                return -EIO;
+        }
+
+        jsize buffer_count = (*env)->GetArrayLength(env, opaque->legacy_input_buffers);
+        if (J4A_ExceptionCheck__catchAll(env) || buffer_count < 0 ||
+            idx >= (size_t)buffer_count) {
+            ALOGE("%s: idx(%d) >= count(%d)\n", __func__, (int)idx, (int)buffer_count);
+            return -EINVAL;
+        }
+
+        input_buffer = (*env)->GetObjectArrayElement(env, opaque->legacy_input_buffers, (jsize)idx);
     }
-
-    input_buffer = (*env)->GetObjectArrayElement(env, input_buffer_array, idx);
     if (J4A_ExceptionCheck__catchAll(env) || !input_buffer) {
-        ALOGE("%s: GetObjectArrayElement failed\n", __func__);
-        goto fail;
+        ALOGE("%s: get input buffer failed\n", __func__);
+        return -EIO;
     }
 
-    {
-        jlong buf_size = (*env)->GetDirectBufferCapacity(env, input_buffer);
-        void *buf_ptr  = (*env)->GetDirectBufferAddress(env, input_buffer);
-
-        write_ret = size < buf_size ? size : buf_size;
-        memcpy(buf_ptr, data, write_ret);
+    jlong buffer_size = (*env)->GetDirectBufferCapacity(env, input_buffer);
+    void *buffer_ptr = (*env)->GetDirectBufferAddress(env, input_buffer);
+    if (J4A_ExceptionCheck__catchAll(env) || buffer_size < 0 || (!buffer_ptr && size)) {
+        SDL_JNI_DeleteLocalRefP(env, &input_buffer);
+        return -EIO;
     }
 
-fail:
+    if ((uint64_t)size > (uint64_t)buffer_size) {
+        SDL_JNI_DeleteLocalRefP(env, &input_buffer);
+        return -ENOSPC;
+    }
+
+    if (size)
+        memcpy(buffer_ptr, data, size);
     SDL_JNI_DeleteLocalRefP(env, &input_buffer);
-    SDL_JNI_DeleteLocalRefP(env, &input_buffer_array);
-    return write_ret;
+    return (ssize_t)size;
 }
 
 ssize_t SDL_AMediaCodecJava_dequeueInputBuffer(SDL_AMediaCodec* acodec, int64_t timeoutUs)
@@ -377,6 +445,7 @@ static SDL_AMediaCodec* SDL_AMediaCodecJava_init(JNIEnv *env, jobject android_me
     acodec->func_start                  = SDL_AMediaCodecJava_start;
     acodec->func_stop                   = SDL_AMediaCodecJava_stop;
     acodec->func_flush                  = SDL_AMediaCodecJava_flush;
+    acodec->func_setParameterFloat      = SDL_AMediaCodecJava_setParameterFloat;
 
     acodec->func_writeInputData         = SDL_AMediaCodecJava_writeInputData;
 

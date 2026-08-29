@@ -78,6 +78,7 @@ typedef struct SDL_AMediaCodec
     sdl_amedia_status_t     (*func_start)(SDL_AMediaCodec* acodec);
     sdl_amedia_status_t     (*func_stop)(SDL_AMediaCodec* acodec);
     sdl_amedia_status_t     (*func_flush)(SDL_AMediaCodec* acodec);
+    sdl_amedia_status_t     (*func_setParameterFloat)(SDL_AMediaCodec* acodec, const char *key, float value);
 
     ssize_t                 (*func_writeInputData)(SDL_AMediaCodec* acodec, size_t idx, const uint8_t *data, size_t size);
 
@@ -118,6 +119,7 @@ bool                    SDL_AMediaCodec_isStarted(SDL_AMediaCodec *acodec);
 sdl_amedia_status_t     SDL_AMediaCodec_start(SDL_AMediaCodec* acodec);
 sdl_amedia_status_t     SDL_AMediaCodec_stop(SDL_AMediaCodec* acodec);
 sdl_amedia_status_t     SDL_AMediaCodec_flush(SDL_AMediaCodec* acodec);
+sdl_amedia_status_t     SDL_AMediaCodec_setParameterFloat(SDL_AMediaCodec* acodec, const char *key, float value);
 
 ssize_t                 SDL_AMediaCodec_writeInputData(SDL_AMediaCodec* acodec, size_t idx, const uint8_t *data, size_t size);
 

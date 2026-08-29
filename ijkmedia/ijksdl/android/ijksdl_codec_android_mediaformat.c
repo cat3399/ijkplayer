@@ -55,8 +55,14 @@ void SDL_AMediaFormat_setInt32(SDL_AMediaFormat* aformat, const char* name, int3
     aformat->func_setInt32(aformat, name, value);
 }
 
+void SDL_AMediaFormat_setFloat(SDL_AMediaFormat* aformat, const char* name, float value)
+{
+    assert(aformat->func_setFloat);
+    aformat->func_setFloat(aformat, name, value);
+}
+
 void SDL_AMediaFormat_setBuffer(SDL_AMediaFormat* aformat, const char* name, void* data, size_t size)
 {
-    assert(aformat->func_setInt32);
+    assert(aformat->func_setBuffer);
     aformat->func_setBuffer(aformat, name, data, size);
 }

@@ -113,6 +113,8 @@ typedef enum sdl_amedia_format_key_t {
 //#define AMEDIAFORMAT_KEY_LANGUAGE
 //#define AMEDIAFORMAT_KEY_MAX_HEIGHT
 #define AMEDIAFORMAT_KEY_MAX_INPUT_SIZE         "max-input-size"
+#define AMEDIAFORMAT_KEY_OPERATING_RATE          "operating-rate"
+#define AMEDIAFORMAT_KEY_PRIORITY                "priority"
 //#define AMEDIAFORMAT_KEY_MAX_WIDTH
 #define AMEDIAFORMAT_KEY_MIME                   "mime"
 //#define AMEDIAFORMAT_KEY_PUSH_BLANK_BUFFERS_ON_STOP,

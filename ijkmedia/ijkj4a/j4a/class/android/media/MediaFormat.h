@@ -41,6 +41,10 @@ void J4AC_android_media_MediaFormat__setInteger(JNIEnv *env, jobject thiz, jstri
 void J4AC_android_media_MediaFormat__setInteger__catchAll(JNIEnv *env, jobject thiz, jstring name, jint value);
 void J4AC_android_media_MediaFormat__setInteger__withCString(JNIEnv *env, jobject thiz, const char *name_cstr__, jint value);
 void J4AC_android_media_MediaFormat__setInteger__withCString__catchAll(JNIEnv *env, jobject thiz, const char *name_cstr__, jint value);
+void J4AC_android_media_MediaFormat__setFloat(JNIEnv *env, jobject thiz, jstring name, jfloat value);
+void J4AC_android_media_MediaFormat__setFloat__catchAll(JNIEnv *env, jobject thiz, jstring name, jfloat value);
+void J4AC_android_media_MediaFormat__setFloat__withCString(JNIEnv *env, jobject thiz, const char *name_cstr__, jfloat value);
+void J4AC_android_media_MediaFormat__setFloat__withCString__catchAll(JNIEnv *env, jobject thiz, const char *name_cstr__, jfloat value);
 void J4AC_android_media_MediaFormat__setByteBuffer(JNIEnv *env, jobject thiz, jstring name, jobject bytes);
 void J4AC_android_media_MediaFormat__setByteBuffer__catchAll(JNIEnv *env, jobject thiz, jstring name, jobject bytes);
 void J4AC_android_media_MediaFormat__setByteBuffer__withCString(JNIEnv *env, jobject thiz, const char *name_cstr__, jobject bytes);
@@ -66,6 +70,10 @@ int J4A_loadClass__J4AC_android_media_MediaFormat(JNIEnv *env);
 #define J4AC_MediaFormat__setInteger__catchAll J4AC_android_media_MediaFormat__setInteger__catchAll
 #define J4AC_MediaFormat__setInteger__withCString J4AC_android_media_MediaFormat__setInteger__withCString
 #define J4AC_MediaFormat__setInteger__withCString__catchAll J4AC_android_media_MediaFormat__setInteger__withCString__catchAll
+#define J4AC_MediaFormat__setFloat J4AC_android_media_MediaFormat__setFloat
+#define J4AC_MediaFormat__setFloat__catchAll J4AC_android_media_MediaFormat__setFloat__catchAll
+#define J4AC_MediaFormat__setFloat__withCString J4AC_android_media_MediaFormat__setFloat__withCString
+#define J4AC_MediaFormat__setFloat__withCString__catchAll J4AC_android_media_MediaFormat__setFloat__withCString__catchAll
 #define J4AC_MediaFormat__setByteBuffer J4AC_android_media_MediaFormat__setByteBuffer
 #define J4AC_MediaFormat__setByteBuffer__catchAll J4AC_android_media_MediaFormat__setByteBuffer__catchAll
 #define J4AC_MediaFormat__setByteBuffer__withCString J4AC_android_media_MediaFormat__setByteBuffer__withCString

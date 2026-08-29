@@ -39,8 +39,10 @@ typedef struct J4AC_android_media_MediaCodec {
     jmethodID method_configure;
     jmethodID method_getOutputFormat;
     jmethodID method_getInputBuffers;
+    jmethodID method_getInputBuffer;
     jmethodID method_dequeueInputBuffer;
     jmethodID method_queueInputBuffer;
+    jmethodID method_setParameters;
     jmethodID method_dequeueOutputBuffer;
     jmethodID method_releaseOutputBuffer;
     jmethodID method_start;
@@ -422,6 +424,41 @@ fail:
     return ret_object;
 }
 
+jobject J4AC_android_media_MediaCodec__getInputBuffer(JNIEnv *env, jobject thiz, jint index)
+{
+    return (*env)->CallObjectMethod(env, thiz, class_J4AC_android_media_MediaCodec.method_getInputBuffer, index);
+}
+
+jobject J4AC_android_media_MediaCodec__getInputBuffer__catchAll(JNIEnv *env, jobject thiz, jint index)
+{
+    jobject ret_object = J4AC_android_media_MediaCodec__getInputBuffer(env, thiz, index);
+    if (J4A_ExceptionCheck__catchAll(env) || !ret_object) {
+        return NULL;
+    }
+
+    return ret_object;
+}
+
+jobject J4AC_android_media_MediaCodec__getInputBuffer__asGlobalRef__catchAll(JNIEnv *env, jobject thiz, jint index)
+{
+    jobject ret_object   = NULL;
+    jobject local_object = J4AC_android_media_MediaCodec__getInputBuffer__catchAll(env, thiz, index);
+    if (J4A_ExceptionCheck__catchAll(env) || !local_object) {
+        ret_object = NULL;
+        goto fail;
+    }
+
+    ret_object = J4A_NewGlobalRef__catchAll(env, local_object);
+    if (!ret_object) {
+        ret_object = NULL;
+        goto fail;
+    }
+
+fail:
+    J4A_DeleteLocalRef__p(env, &local_object);
+    return ret_object;
+}
+
 jint J4AC_android_media_MediaCodec__dequeueInputBuffer(JNIEnv *env, jobject thiz, jlong timeoutUs)
 {
     return (*env)->CallIntMethod(env, thiz, class_J4AC_android_media_MediaCodec.method_dequeueInputBuffer, timeoutUs);
@@ -445,6 +482,17 @@ void J4AC_android_media_MediaCodec__queueInputBuffer(JNIEnv *env, jobject thiz, 
 void J4AC_android_media_MediaCodec__queueInputBuffer__catchAll(JNIEnv *env, jobject thiz, jint index, jint offset, jint size, jlong presentationTimeUs, jint flags)
 {
     J4AC_android_media_MediaCodec__queueInputBuffer(env, thiz, index, offset, size, presentationTimeUs, flags);
+    J4A_ExceptionCheck__catchAll(env);
+}
+
+void J4AC_android_media_MediaCodec__setParameters(JNIEnv *env, jobject thiz, jobject params)
+{
+    (*env)->CallVoidMethod(env, thiz, class_J4AC_android_media_MediaCodec.method_setParameters, params);
+}
+
+void J4AC_android_media_MediaCodec__setParameters__catchAll(JNIEnv *env, jobject thiz, jobject params)
+{
+    J4AC_android_media_MediaCodec__setParameters(env, thiz, params);
     J4A_ExceptionCheck__catchAll(env);
 }
 
@@ -573,6 +621,15 @@ int J4A_loadClass__J4AC_android_media_MediaCodec(JNIEnv *env)
     if (class_J4AC_android_media_MediaCodec.method_getInputBuffers == NULL)
         goto fail;
 
+    if (J4A_GetSystemAndroidApiLevel(env) >= 21) {
+        class_id = class_J4AC_android_media_MediaCodec.id;
+        name     = "getInputBuffer";
+        sign     = "(I)Ljava/nio/ByteBuffer;";
+        class_J4AC_android_media_MediaCodec.method_getInputBuffer = J4A_GetMethodID__catchAll(env, class_id, name, sign);
+        if (class_J4AC_android_media_MediaCodec.method_getInputBuffer == NULL)
+            goto fail;
+    }
+
     class_id = class_J4AC_android_media_MediaCodec.id;
     name     = "dequeueInputBuffer";
     sign     = "(J)I";
@@ -586,6 +643,15 @@ int J4A_loadClass__J4AC_android_media_MediaCodec(JNIEnv *env)
     class_J4AC_android_media_MediaCodec.method_queueInputBuffer = J4A_GetMethodID__catchAll(env, class_id, name, sign);
     if (class_J4AC_android_media_MediaCodec.method_queueInputBuffer == NULL)
         goto fail;
+
+    if (J4A_GetSystemAndroidApiLevel(env) >= 23) {
+        class_id = class_J4AC_android_media_MediaCodec.id;
+        name     = "setParameters";
+        sign     = "(Landroid/os/Bundle;)V";
+        class_J4AC_android_media_MediaCodec.method_setParameters = J4A_GetMethodID__catchAll(env, class_id, name, sign);
+        if (class_J4AC_android_media_MediaCodec.method_setParameters == NULL)
+            goto fail;
+    }
 
     class_id = class_J4AC_android_media_MediaCodec.id;
     name     = "dequeueOutputBuffer";

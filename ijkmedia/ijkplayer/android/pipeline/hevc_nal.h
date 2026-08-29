@@ -20,7 +20,7 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-#include <limits.h>
+#include <stdint.h>
 #include "libavcodec/avcodec.h"
 #include "ijksdl/ijksdl_log.h"
 
@@ -30,11 +30,13 @@ int convert_hevc_nal_units(const uint8_t *p_buf,size_t i_buf_size,
                            size_t *p_sps_pps_size,size_t *p_nal_size)
 {
     int i, num_arrays;
-    const uint8_t *p_end = p_buf + i_buf_size;
-    uint32_t i_sps_pps_size = 0;
+    const uint8_t *p_end;
+    size_t i_sps_pps_size = 0;
 
-    if( i_buf_size <= 3 || ( !p_buf[0] && !p_buf[1] && p_buf[2] <= 1 ) )
+    if (!p_buf || !p_sps_pps_size || i_buf_size <= 3 || p_buf[0] != 1)
         return -1;
+
+    p_end = p_buf + i_buf_size;
 
     if( p_end - p_buf < 23 )
     {
@@ -84,21 +86,29 @@ int convert_hevc_nal_units(const uint8_t *p_buf,size_t i_buf_size,
                 return -1;
             }
 
-            if( i_sps_pps_size + 4 + i_nal_size > i_out_buf_size )
+            if (i_sps_pps_size > SIZE_MAX - 4 ||
+                (size_t)i_nal_size > SIZE_MAX - i_sps_pps_size - 4)
+            {
+                ALOGE( "Codec-specific data size overflow" );
+                return -1;
+            }
+            if (p_out_buf && i_sps_pps_size + 4 + i_nal_size > i_out_buf_size)
             {
                 ALOGE( "Output buffer too small" );
                 return -1;
             }
 
-            p_out_buf[i_sps_pps_size++] = 0;
-            p_out_buf[i_sps_pps_size++] = 0;
-            p_out_buf[i_sps_pps_size++] = 0;
-            p_out_buf[i_sps_pps_size++] = 1;
-
-            memcpy(p_out_buf + i_sps_pps_size, p_buf, i_nal_size);
+            if (p_out_buf)
+            {
+                p_out_buf[i_sps_pps_size + 0] = 0;
+                p_out_buf[i_sps_pps_size + 1] = 0;
+                p_out_buf[i_sps_pps_size + 2] = 0;
+                p_out_buf[i_sps_pps_size + 3] = 1;
+                memcpy(p_out_buf + i_sps_pps_size + 4, p_buf, i_nal_size);
+            }
             p_buf += i_nal_size;
 
-            i_sps_pps_size += i_nal_size;
+            i_sps_pps_size += 4 + i_nal_size;
         }
     }
 

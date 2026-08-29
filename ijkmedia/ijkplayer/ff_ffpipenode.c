@@ -85,3 +85,16 @@ int ffpipenode_flush(IJKFF_Pipenode *node)
 
     return node->func_flush(node);
 }
+
+int ffpipenode_set_playback_rate(IJKFF_Pipenode *node, float rate)
+{
+    int ret;
+
+    if (!node || !node->func_set_playback_rate)
+        return 0;
+
+    SDL_LockMutex(node->mutex);
+    ret = node->func_set_playback_rate(node, rate);
+    SDL_UnlockMutex(node->mutex);
+    return ret;
+}

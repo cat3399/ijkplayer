@@ -4982,6 +4982,7 @@ void ffp_set_playback_rate(FFPlayer *ffp, float rate)
     av_log(ffp, AV_LOG_INFO, "Playback rate: %f\n", rate);
     ffp->pf_playback_rate = rate;
     ffp->pf_playback_rate_changed = 1;
+    ffpipenode_set_playback_rate(ffp->node_vdec, rate);
 }
 
 void ffp_set_playback_volume(FFPlayer *ffp, float volume)

@@ -35,6 +35,7 @@ struct IJKFF_Pipenode {
     void (*func_destroy) (IJKFF_Pipenode *node);
     int  (*func_run_sync)(IJKFF_Pipenode *node);
     int  (*func_flush)   (IJKFF_Pipenode *node); // optional
+    int  (*func_set_playback_rate)(IJKFF_Pipenode *node, float rate); // optional
 };
 
 IJKFF_Pipenode *ffpipenode_alloc(size_t opaque_size);
@@ -43,5 +44,6 @@ void ffpipenode_free_p(IJKFF_Pipenode **node);
 
 int  ffpipenode_run_sync(IJKFF_Pipenode *node);
 int  ffpipenode_flush(IJKFF_Pipenode *node);
+int  ffpipenode_set_playback_rate(IJKFF_Pipenode *node, float rate);
 
 #endif

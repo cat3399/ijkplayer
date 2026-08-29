@@ -28,6 +28,7 @@ typedef struct J4AC_android_media_MediaFormat {
     jmethodID method_createVideoFormat;
     jmethodID method_getInteger;
     jmethodID method_setInteger;
+    jmethodID method_setFloat;
     jmethodID method_setByteBuffer;
 } J4AC_android_media_MediaFormat;
 static J4AC_android_media_MediaFormat class_J4AC_android_media_MediaFormat;
@@ -256,6 +257,45 @@ fail:
     J4A_DeleteLocalRef__p(env, &name);
 }
 
+void J4AC_android_media_MediaFormat__setFloat(JNIEnv *env, jobject thiz, jstring name, jfloat value)
+{
+    (*env)->CallVoidMethod(env, thiz, class_J4AC_android_media_MediaFormat.method_setFloat, name, value);
+}
+
+void J4AC_android_media_MediaFormat__setFloat__catchAll(JNIEnv *env, jobject thiz, jstring name, jfloat value)
+{
+    J4AC_android_media_MediaFormat__setFloat(env, thiz, name, value);
+    J4A_ExceptionCheck__catchAll(env);
+}
+
+void J4AC_android_media_MediaFormat__setFloat__withCString(JNIEnv *env, jobject thiz, const char *name_cstr__, jfloat value)
+{
+    jstring name = NULL;
+
+    name = (*env)->NewStringUTF(env, name_cstr__);
+    if (J4A_ExceptionCheck__throwAny(env) || !name)
+        goto fail;
+
+    J4AC_android_media_MediaFormat__setFloat(env, thiz, name, value);
+
+fail:
+    J4A_DeleteLocalRef__p(env, &name);
+}
+
+void J4AC_android_media_MediaFormat__setFloat__withCString__catchAll(JNIEnv *env, jobject thiz, const char *name_cstr__, jfloat value)
+{
+    jstring name = NULL;
+
+    name = (*env)->NewStringUTF(env, name_cstr__);
+    if (J4A_ExceptionCheck__catchAll(env) || !name)
+        goto fail;
+
+    J4AC_android_media_MediaFormat__setFloat__catchAll(env, thiz, name, value);
+
+fail:
+    J4A_DeleteLocalRef__p(env, &name);
+}
+
 void J4AC_android_media_MediaFormat__setByteBuffer(JNIEnv *env, jobject thiz, jstring name, jobject bytes)
 {
     (*env)->CallVoidMethod(env, thiz, class_J4AC_android_media_MediaFormat.method_setByteBuffer, name, bytes);
@@ -344,6 +384,13 @@ int J4A_loadClass__J4AC_android_media_MediaFormat(JNIEnv *env)
     sign     = "(Ljava/lang/String;I)V";
     class_J4AC_android_media_MediaFormat.method_setInteger = J4A_GetMethodID__catchAll(env, class_id, name, sign);
     if (class_J4AC_android_media_MediaFormat.method_setInteger == NULL)
+        goto fail;
+
+    class_id = class_J4AC_android_media_MediaFormat.id;
+    name     = "setFloat";
+    sign     = "(Ljava/lang/String;F)V";
+    class_J4AC_android_media_MediaFormat.method_setFloat = J4A_GetMethodID__catchAll(env, class_id, name, sign);
+    if (class_J4AC_android_media_MediaFormat.method_setFloat == NULL)
         goto fail;
 
     class_id = class_J4AC_android_media_MediaFormat.id;

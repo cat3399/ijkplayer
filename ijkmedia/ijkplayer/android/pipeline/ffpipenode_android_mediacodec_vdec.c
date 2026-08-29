@@ -22,7 +22,12 @@
  */
 
 #include "ffpipenode_android_mediacodec_vdec.h"
+#include <errno.h>
+#include <float.h>
+#include <limits.h>
 #include <strings.h>
+
+#include "libavutil/intreadwrite.h"
 
 #include "ijksdl/android/ijksdl_android_jni.h"
 #include "ijksdl/android/ijksdl_codec_android_mediaformat_java.h"
@@ -39,10 +44,8 @@
 #include "ffpipeline_android.h"
 #include "ijk_dolby_vision.h"
 
-#define AMC_USE_AVBITSTREAM_FILTER 0
 #ifndef AMCTRACE
-//#define AMCTRACE(...)
-#define AMCTRACE ALOGE
+#define AMCTRACE(...)
 #endif
 
 #define AMC_INPUT_TIMEOUT_US  (100 * 1000)
@@ -55,6 +58,12 @@
 
 #define ACODEC_RETRY -1
 #define ACODEC_EXIT  -2
+
+typedef enum AMCRecoveryAction {
+    AMC_RECOVERY_NONE = 0,
+    AMC_RECOVERY_FLUSH,
+    AMC_RECOVERY_RECREATE,
+} AMCRecoveryAction;
 
 typedef struct AMC_Buf_Out {
     int port;
@@ -80,22 +89,12 @@ typedef struct IJKFF_Pipenode_Opaque {
     int                       frame_height;
     int                       frame_rotate_degrees;
 
-    AVCodecContext           *avctx; // not own
     AVCodecParameters        *codecpar;
     IJKDolbyVisionConfig      dovi;
     bool                      is_dolby_vision;
     bool                      using_dolby_vision_codec;
     bool                      using_base_layer_fallback;
-#if AMC_USE_AVBITSTREAM_FILTER
-    AVBitStreamFilterContext *bsfc;  // own
-#endif
-
-#if AMC_USE_AVBITSTREAM_FILTER
-    uint8_t                  *orig_extradata;
-    int                       orig_extradata_size;
-#else
     size_t                    nal_size;
-#endif
 
     SDL_Thread               _enqueue_thread;
     SDL_Thread               *enqueue_thread;
@@ -103,22 +102,14 @@ typedef struct IJKFF_Pipenode_Opaque {
     SDL_mutex                *acodec_mutex;
     SDL_cond                 *acodec_cond;
 
-    volatile bool             acodec_flush_request;
-    volatile bool             acodec_reconfigure_request;
+    volatile bool             acodec_control_in_progress;
 
     SDL_mutex                *acodec_first_dequeue_output_mutex;
     SDL_cond                 *acodec_first_dequeue_output_cond;
     volatile bool             acodec_first_dequeue_output_request;
     bool                      aformat_need_recreate;
 
-    SDL_mutex                *any_input_mutex;
-    SDL_cond                 *any_input_cond;
-
     int                       input_packet_count;
-    int                       input_error_count;
-    int                       output_error_count;
-
-    bool                      quirk_reconfigure_with_new_codec;
 
     int                       n_buf_out;
     AMC_Buf_Out               *amc_buf_out;
@@ -126,8 +117,196 @@ typedef struct IJKFF_Pipenode_Opaque {
     double                    last_queued_pts;
 
     SDL_SpeedSampler          sampler;
+    AMCRecoveryAction         recovery_action;
+    bool                      waiting_for_keyframe;
+    int                       packet_retry_count;
+    int                       max_input_size;
+    float                     requested_playback_rate;
+    bool                      playback_rate_pending;
+    volatile int              fatal_error;
     volatile bool             abort;
 } IJKFF_Pipenode_Opaque;
+
+static void request_recovery(IJKFF_Pipenode *node, AMCRecoveryAction action)
+{
+    IJKFF_Pipenode_Opaque *opaque = node->opaque;
+
+    SDL_LockMutex(node->mutex);
+    if (action > opaque->recovery_action)
+        opaque->recovery_action = action;
+    SDL_UnlockMutex(node->mutex);
+}
+
+static AMCRecoveryAction take_recovery_request(IJKFF_Pipenode *node)
+{
+    IJKFF_Pipenode_Opaque *opaque = node->opaque;
+    AMCRecoveryAction action;
+
+    SDL_LockMutex(node->mutex);
+    action = opaque->recovery_action;
+    opaque->recovery_action = AMC_RECOVERY_NONE;
+    SDL_UnlockMutex(node->mutex);
+    return action;
+}
+
+static int func_set_playback_rate(IJKFF_Pipenode *node, float rate)
+{
+    IJKFF_Pipenode_Opaque *opaque = node->opaque;
+
+    if (!(rate > 0.0f))
+        return AVERROR(EINVAL);
+
+    opaque->requested_playback_rate = rate;
+    opaque->playback_rate_pending = true;
+    return 0;
+}
+
+static float get_source_frame_rate(IJKFF_Pipenode_Opaque *opaque)
+{
+    VideoState *is = opaque->ffp->is;
+    AVRational frame_rate;
+    double value;
+
+    if (!is || !is->ic || !is->video_st)
+        return 0.0f;
+
+    frame_rate = av_guess_frame_rate(is->ic, is->video_st, NULL);
+    value = av_q2d(frame_rate);
+    return value > 0.0 && value <= FLT_MAX ? (float)value : 0.0f;
+}
+
+static float get_operating_rate(IJKFF_Pipenode *node)
+{
+    IJKFF_Pipenode_Opaque *opaque = node->opaque;
+    float frame_rate = get_source_frame_rate(opaque);
+    float playback_rate;
+
+    SDL_LockMutex(node->mutex);
+    playback_rate = opaque->requested_playback_rate > 0.0f
+                      ? opaque->requested_playback_rate : 1.0f;
+    SDL_UnlockMutex(node->mutex);
+
+    if (!(frame_rate > 0.0f) || playback_rate > FLT_MAX / frame_rate)
+        return 0.0f;
+    return frame_rate * playback_rate;
+}
+
+static int get_codec_max_input_size(enum AVCodecID codec_id, int width, int height)
+{
+    uint64_t aligned_width;
+    uint64_t aligned_height;
+    uint64_t size;
+
+    if (width <= 0 || height <= 0)
+        return 0;
+
+    if (codec_id == AV_CODEC_ID_H264) {
+        aligned_width = ((uint64_t)width + 15) & ~(uint64_t)15;
+        aligned_height = ((uint64_t)height + 15) & ~(uint64_t)15;
+        size = aligned_width * aligned_height * 3 / 4;
+    } else {
+        size = (uint64_t)width * (uint64_t)height * 3 / 4;
+        if (codec_id == AV_CODEC_ID_HEVC && size < 2 * 1024 * 1024)
+            size = 2 * 1024 * 1024;
+    }
+
+    return size > INT_MAX ? INT_MAX : (int)size;
+}
+
+static bool packet_starts_with_annexb(const uint8_t *data, size_t size)
+{
+    return data && ((size >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1) ||
+                    (size >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1));
+}
+
+static int convert_packet_to_annexb(AVPacket *packet, size_t nal_size)
+{
+    AVPacket converted = {0};
+    size_t in_offset = 0;
+    size_t out_size = 0;
+
+    if (!packet || packet->size <= 0 || nal_size == 0)
+        return 0;
+    if (nal_size < 1 || nal_size > 4)
+        return AVERROR_INVALIDDATA;
+
+    while (in_offset < (size_t)packet->size) {
+        uint32_t unit_size = 0;
+        size_t i;
+
+        if ((size_t)packet->size - in_offset < nal_size)
+            return AVERROR_INVALIDDATA;
+        for (i = 0; i < nal_size; ++i)
+            unit_size = (unit_size << 8) | packet->data[in_offset + i];
+        in_offset += nal_size;
+        if (unit_size == 0 || unit_size > (size_t)packet->size - in_offset)
+            return AVERROR_INVALIDDATA;
+        if (out_size > INT_MAX - 4 || unit_size > INT_MAX - 4 - out_size)
+            return AVERROR(EOVERFLOW);
+        out_size += 4 + unit_size;
+        in_offset += unit_size;
+    }
+
+    if (nal_size == 4) {
+        int ret = av_packet_make_writable(packet);
+        if (ret < 0)
+            return ret;
+
+        in_offset = 0;
+        while (in_offset < (size_t)packet->size) {
+            uint32_t unit_size = AV_RB32(packet->data + in_offset);
+            AV_WB32(packet->data + in_offset, 1);
+            in_offset += 4 + unit_size;
+        }
+        return 0;
+    }
+
+    {
+        int ret = av_new_packet(&converted, (int)out_size);
+        if (ret < 0)
+            return ret;
+        ret = av_packet_copy_props(&converted, packet);
+        if (ret < 0) {
+            av_packet_unref(&converted);
+            return ret;
+        }
+    }
+
+    in_offset = 0;
+    out_size = 0;
+    while (in_offset < (size_t)packet->size) {
+        uint32_t unit_size = 0;
+        size_t i;
+
+        for (i = 0; i < nal_size; ++i)
+            unit_size = (unit_size << 8) | packet->data[in_offset + i];
+        in_offset += nal_size;
+        AV_WB32(converted.data + out_size, 1);
+        memcpy(converted.data + out_size + 4, packet->data + in_offset, unit_size);
+        out_size += 4 + unit_size;
+        in_offset += unit_size;
+    }
+
+    av_packet_unref(packet);
+    av_packet_move_ref(packet, &converted);
+    return 0;
+}
+
+static int reserve_input_size(IJKFF_Pipenode_Opaque *opaque, size_t packet_size)
+{
+    uint64_t target;
+
+    if (packet_size > INT_MAX)
+        return AVERROR(EOVERFLOW);
+
+    target = ((uint64_t)packet_size * 3 + 1) / 2;
+    if (target > INT_MAX)
+        target = INT_MAX;
+    if ((int)target > opaque->max_input_size)
+        opaque->max_input_size = (int)target;
+    opaque->aformat_need_recreate = true;
+    return 0;
+}
 
 static bool is_supported_h264_profile(int profile)
 {
@@ -364,13 +543,6 @@ static SDL_AMediaCodec *create_codec_l(JNIEnv *env, IJKFF_Pipenode *node)
 #endif
 
     if (acodec) {
-        // QUIRK: always recreate MediaCodec for reconfigure
-        opaque->quirk_reconfigure_with_new_codec = true;
-        /*-
-        if (0 == strncasecmp(mcc->codec_name, "OMX.TI.DUCATI1.", 15)) {
-            opaque->quirk_reconfigure_with_new_codec = true;
-        }
-        */
         /* delaying output makes it possible to correct frame order, hopefully */
         if (0 == strncasecmp(mcc->codec_name, "OMX.TI.DUCATI1.", 15)) {
             /* this is the only acceptable value on Nexus S */
@@ -390,131 +562,182 @@ static SDL_AMediaCodec *create_codec_l(JNIEnv *env, IJKFF_Pipenode *node)
     return acodec;
 }
 
+static int set_codec_specific_data(IJKFF_Pipenode_Opaque *opaque)
+{
+    const uint8_t *extradata = opaque->codecpar->extradata;
+    size_t extradata_size;
+
+    opaque->nal_size = 0;
+    if (!extradata || opaque->codecpar->extradata_size <= 0)
+        return 0;
+    extradata_size = (size_t)opaque->codecpar->extradata_size;
+
+    if (opaque->codecpar->codec_id == AV_CODEC_ID_H264 ||
+        opaque->codecpar->codec_id == AV_CODEC_ID_HEVC) {
+        uint8_t *converted = NULL;
+        size_t converted_size = 0;
+        int ret;
+
+        if (packet_starts_with_annexb(extradata, extradata_size)) {
+            SDL_AMediaFormat_setBuffer(opaque->input_aformat, "csd-0",
+                                       (void *)extradata, extradata_size);
+            return 0;
+        }
+
+        if (extradata[0] != 1)
+            return AVERROR_INVALIDDATA;
+
+        if (opaque->codecpar->codec_id == AV_CODEC_ID_H264) {
+            ret = convert_sps_pps(extradata, extradata_size, NULL, 0,
+                                  &converted_size, &opaque->nal_size);
+        } else {
+            ret = convert_hevc_nal_units(extradata, extradata_size, NULL, 0,
+                                         &converted_size, &opaque->nal_size);
+        }
+        if (ret < 0 || converted_size == 0)
+            return AVERROR_INVALIDDATA;
+
+        converted = av_malloc(converted_size);
+        if (!converted)
+            return AVERROR(ENOMEM);
+
+        if (opaque->codecpar->codec_id == AV_CODEC_ID_H264) {
+            ret = convert_sps_pps(extradata, extradata_size,
+                                  converted, converted_size,
+                                  &converted_size, &opaque->nal_size);
+        } else {
+            ret = convert_hevc_nal_units(extradata, extradata_size,
+                                         converted, converted_size,
+                                         &converted_size, &opaque->nal_size);
+        }
+        if (ret == 0)
+            SDL_AMediaFormat_setBuffer(opaque->input_aformat, "csd-0",
+                                       converted, converted_size);
+        av_free(converted);
+        return ret < 0 ? AVERROR_INVALIDDATA : 0;
+    }
+
+    if (opaque->codecpar->codec_id == AV_CODEC_ID_MPEG4) {
+        size_t decoder_config_size;
+        size_t elementary_stream_size;
+        size_t esds_size;
+        uint8_t *converted;
+
+        if (extradata_size > SIZE_MAX - 0x25)
+            return AVERROR(EOVERFLOW);
+        decoder_config_size = extradata_size + 0x18;
+        elementary_stream_size = decoder_config_size + 0x08;
+        esds_size = elementary_stream_size + 0x05;
+        converted = av_mallocz(esds_size);
+        if (!converted)
+            return AVERROR(ENOMEM);
+        restore_mpeg4_esds(opaque->codecpar, extradata, extradata_size,
+                           elementary_stream_size, decoder_config_size,
+                           converted);
+        SDL_AMediaFormat_setBuffer(opaque->input_aformat, "csd-0",
+                                   converted, esds_size);
+        av_free(converted);
+        return 0;
+    }
+
+    SDL_AMediaFormat_setBuffer(opaque->input_aformat, "csd-0",
+                               (void *)extradata, extradata_size);
+    return 0;
+}
+
 static int recreate_format_l(JNIEnv *env, IJKFF_Pipenode *node)
 {
-    IJKFF_Pipenode_Opaque *opaque         = node->opaque;
-    FFPlayer              *ffp            = opaque->ffp;
-    const char            *codec_mime_type = opaque->mcc.codec_mime_type[0]
-                                               ? opaque->mcc.codec_mime_type
-                                               : opaque->mcc.mime_type;
-    int                    rotate_degrees = 0;
+    IJKFF_Pipenode_Opaque *opaque = node->opaque;
+    FFPlayer *ffp = opaque->ffp;
+    const char *codec_mime_type = opaque->mcc.codec_mime_type[0]
+                                    ? opaque->mcc.codec_mime_type
+                                    : opaque->mcc.mime_type;
+    float frame_rate;
+    float operating_rate;
+    int rotate_degrees;
+    int recommended_input_size;
+    int ret;
 
     ALOGI("AMediaFormat: requested=%s codec=%s profile=%d level=%d, %dx%d\n",
-          opaque->mcc.mime_type,
-          codec_mime_type,
-          opaque->mcc.profile,
-          opaque->mcc.level,
-          opaque->codecpar->width,
-          opaque->codecpar->height);
+          opaque->mcc.mime_type, codec_mime_type,
+          opaque->mcc.profile, opaque->mcc.level,
+          opaque->codecpar->width, opaque->codecpar->height);
+
+    SDL_AMediaFormat_deleteP(&opaque->input_aformat);
     SDL_AMediaFormat_deleteP(&opaque->output_aformat);
     opaque->input_aformat = SDL_AMediaFormatJava_createVideoFormat(
-        env,
-        codec_mime_type,
+        env, codec_mime_type,
+        opaque->codecpar->width, opaque->codecpar->height);
+    if (!opaque->input_aformat)
+        return AVERROR(ENOMEM);
+
+    recommended_input_size = get_codec_max_input_size(
+        opaque->codecpar->codec_id,
         opaque->codecpar->width,
         opaque->codecpar->height);
-    if (!opaque->input_aformat)
-        goto fail;
+    if (recommended_input_size > opaque->max_input_size)
+        opaque->max_input_size = recommended_input_size;
+    if (opaque->max_input_size > 0) {
+        SDL_AMediaFormat_setInt32(
+            opaque->input_aformat,
+            AMEDIAFORMAT_KEY_MAX_INPUT_SIZE,
+            opaque->max_input_size);
+    }
+
+    frame_rate = get_source_frame_rate(opaque);
+    if (frame_rate > 0.0f) {
+        SDL_AMediaFormat_setFloat(
+            opaque->input_aformat,
+            AMEDIAFORMAT_KEY_FRAME_RATE,
+            frame_rate);
+    }
+
+    if (SDL_Android_GetApiLevel() >= IJK_API_23_M) {
+        SDL_AMediaFormat_setInt32(
+            opaque->input_aformat,
+            AMEDIAFORMAT_KEY_PRIORITY,
+            0);
+        operating_rate = get_operating_rate(node);
+        if (operating_rate > 0.0f) {
+            SDL_AMediaFormat_setFloat(
+                opaque->input_aformat,
+                AMEDIAFORMAT_KEY_OPERATING_RATE,
+                operating_rate);
+        }
+    }
 
     if (opaque->using_dolby_vision_codec) {
-        /*
-         * Some Dolby Vision decoders reject an otherwise valid format unless
-         * the Android DolbyVisionProfile* value is provided explicitly.
-         */
         SDL_AMediaFormat_setInt32(
             opaque->input_aformat, "profile", opaque->mcc.profile);
     }
 
-    if (opaque->codecpar->extradata && opaque->codecpar->extradata_size > 0) {
-        if ((opaque->codecpar->codec_id == AV_CODEC_ID_H264 && opaque->codecpar->extradata[0] == 1)
-            || (opaque->codecpar->codec_id == AV_CODEC_ID_HEVC && opaque->codecpar->extradata_size > 3
-                && (opaque->codecpar->extradata[0] == 1 || opaque->codecpar->extradata[1] == 1))) {
-#if AMC_USE_AVBITSTREAM_FILTER
-            if (opaque->codecpar->codec_id == AV_CODEC_ID_H264) {
-                opaque->bsfc = av_bitstream_filter_init("h264_mp4toannexb");
-                if (!opaque->bsfc) {
-                    ALOGE("Cannot open the h264_mp4toannexb BSF!\n");
-                    goto fail;
-                }
-            } else {
-                opaque->bsfc = av_bitstream_filter_init("hevc_mp4toannexb");
-                if (!opaque->bsfc) {
-                    ALOGE("Cannot open the hevc_mp4toannexb BSF!\n");
-                    goto fail;
-                }
-            }
-
-            opaque->orig_extradata_size = opaque->codecpar->extradata_size;
-            opaque->orig_extradata = (uint8_t*) av_mallocz(opaque->codecpar->extradata_size + FF_INPUT_BUFFER_PADDING_SIZE);
-            if (!opaque->orig_extradata) {
-                goto fail;
-            }
-            memcpy(opaque->orig_extradata, opaque->codecpar->extradata, opaque->codecpar->extradata_size);
-            for(int i = 0; i < opaque->codecpar->extradata_size; i+=4) {
-                ALOGE("csd-0[%d]: %02x%02x%02x%02x\n", opaque->codecpar->extradata_size, (int)opaque->codecpar->extradata[i+0], (int)opaque->codecpar->extradata[i+1], (int)opaque->codecpar->extradata[i+2], (int)opaque->codecpar->extradata[i+3]);
-            }
-            SDL_AMediaFormat_setBuffer(opaque->input_aformat, "csd-0", opaque->codecpar->extradata, opaque->codecpar->extradata_size);
-#else
-            size_t   sps_pps_size   = 0;
-            size_t   convert_size   = opaque->codecpar->extradata_size + 20;
-            uint8_t *convert_buffer = (uint8_t *)calloc(1, convert_size);
-            if (!convert_buffer) {
-                ALOGE("%s:sps_pps_buffer: alloc failed\n", __func__);
-                goto fail;
-            }
-            if (opaque->codecpar->codec_id == AV_CODEC_ID_H264) {
-                if (0 != convert_sps_pps(opaque->codecpar->extradata, opaque->codecpar->extradata_size,
-                                         convert_buffer, convert_size,
-                                         &sps_pps_size, &opaque->nal_size)) {
-                    ALOGE("%s:convert_sps_pps: failed\n", __func__);
-                    goto fail;
-                }
-            } else {
-                if (0 != convert_hevc_nal_units(opaque->codecpar->extradata, opaque->codecpar->extradata_size,
-                                                convert_buffer, convert_size,
-                                                &sps_pps_size, &opaque->nal_size)) {
-                    ALOGE("%s:convert_hevc_nal_units: failed\n", __func__);
-                    goto fail;
-                }
-            }
-            SDL_AMediaFormat_setBuffer(opaque->input_aformat, "csd-0", convert_buffer, sps_pps_size);
-            for(int i = 0; i < sps_pps_size; i+=4) {
-                ALOGE("csd-0[%d]: %02x%02x%02x%02x\n", (int)sps_pps_size, (int)convert_buffer[i+0], (int)convert_buffer[i+1], (int)convert_buffer[i+2], (int)convert_buffer[i+3]);
-            }
-            free(convert_buffer);
-#endif
-        } else if (opaque->codecpar->codec_id == AV_CODEC_ID_MPEG4) {
-            size_t esds_dec_dscr_type_length = opaque->codecpar->extradata_size + 0x18;
-            size_t esds_es_dscr_type_length = esds_dec_dscr_type_length + 0x08;
-            size_t esds_size = esds_es_dscr_type_length + 0x05;
-            uint8_t *convert_buffer = (uint8_t *)calloc(1, esds_size);
-            restore_mpeg4_esds(opaque->codecpar, opaque->codecpar->extradata, opaque->codecpar->extradata_size, esds_es_dscr_type_length, esds_dec_dscr_type_length, convert_buffer);
-            SDL_AMediaFormat_setBuffer(opaque->input_aformat, "csd-0", convert_buffer, esds_size);
-            free(convert_buffer);
-        } else {
-            // Codec specific data
-            // SDL_AMediaFormat_setBuffer(opaque->aformat, "csd-0", opaque->codecpar->extradata, opaque->codecpar->extradata_size);
-            ALOGE("csd-0: naked\n");
-        }
-    } else {
-        ALOGE("no buffer(%d)\n", opaque->codecpar->extradata_size);
+    ret = set_codec_specific_data(opaque);
+    if (ret < 0) {
+        ALOGE("%s: invalid codec-specific data (%d)\n", __func__, ret);
+        goto fail;
     }
 
+    opaque->frame_rotate_degrees = 0;
     rotate_degrees = ffp_get_video_rotate_degrees(ffp);
     if (ffp->mediacodec_auto_rotate &&
         rotate_degrees != 0 &&
         SDL_Android_GetApiLevel() >= IJK_API_21_LOLLIPOP) {
         ALOGI("amc: rotate in decoder: %d\n", rotate_degrees);
         opaque->frame_rotate_degrees = rotate_degrees;
-        SDL_AMediaFormat_setInt32(opaque->input_aformat, "rotation-degrees", rotate_degrees);
+        SDL_AMediaFormat_setInt32(
+            opaque->input_aformat, "rotation-degrees", rotate_degrees);
         ffp_notify_msg2(ffp, FFP_MSG_VIDEO_ROTATION_CHANGED, 0);
     } else {
         ALOGI("amc: rotate notify: %d\n", rotate_degrees);
-        ffp_notify_msg2(ffp, FFP_MSG_VIDEO_ROTATION_CHANGED, rotate_degrees);
+        ffp_notify_msg2(
+            ffp, FFP_MSG_VIDEO_ROTATION_CHANGED, rotate_degrees);
     }
 
     return 0;
+
 fail:
-    return -1;
+    SDL_AMediaFormat_deleteP(&opaque->input_aformat);
+    return ret;
 }
 
 static int reconfigure_codec_l(JNIEnv *env, IJKFF_Pipenode *node, jobject new_surface)
@@ -523,16 +746,18 @@ static int reconfigure_codec_l(JNIEnv *env, IJKFF_Pipenode *node, jobject new_su
     int                    ret      = 0;
     sdl_amedia_status_t    amc_ret  = 0;
     jobject                prev_jsurface = NULL;
+    jobject                next_jsurface = NULL;
 
-    prev_jsurface = opaque->jsurface;
     if (new_surface) {
-        opaque->jsurface = (*env)->NewGlobalRef(env, new_surface);
-        if (J4A_ExceptionCheck__catchAll(env) || !opaque->jsurface)
+        next_jsurface = (*env)->NewGlobalRef(env, new_surface);
+        if (J4A_ExceptionCheck__catchAll(env) || !next_jsurface) {
+            ret = AVERROR_EXTERNAL;
             goto fail;
-    } else {
-        opaque->jsurface = NULL;
+        }
     }
 
+    prev_jsurface = opaque->jsurface;
+    opaque->jsurface = next_jsurface;
     SDL_JNI_DeleteGlobalRefP(env, &prev_jsurface);
 
     if (!opaque->acodec) {
@@ -550,17 +775,14 @@ static int reconfigure_codec_l(JNIEnv *env, IJKFF_Pipenode *node, jobject new_su
                 SDL_VoutAndroid_invalidateAllBuffers(opaque->weak_vout);
                 SDL_AMediaCodec_stop(opaque->acodec);
             }
-            if (opaque->quirk_reconfigure_with_new_codec) {
-                ALOGI("quirk: reconfigure with new codec");
-                SDL_AMediaCodec_decreaseReferenceP(&opaque->acodec);
-                SDL_VoutAndroid_setAMediaCodec(opaque->weak_vout, NULL);
+            SDL_AMediaCodec_decreaseReferenceP(&opaque->acodec);
+            SDL_VoutAndroid_setAMediaCodec(opaque->weak_vout, NULL);
 
-                opaque->acodec = create_codec_l(env, node);
-                if (!opaque->acodec) {
-                    ALOGE("%s:open_video_decoder: create_codec failed\n", __func__);
-                    ret = -1;
-                    goto fail;
-                }
+            opaque->acodec = create_codec_l(env, node);
+            if (!opaque->acodec) {
+                ALOGE("%s:open_video_decoder: create_codec failed\n", __func__);
+                ret = -1;
+                goto fail;
             }
         }
 
@@ -596,28 +818,29 @@ static int configure_codec_l(JNIEnv *env, IJKFF_Pipenode *node, jobject new_surf
     int                              ret = 0;
     sdl_amedia_status_t          amc_ret = 0;
     jobject                prev_jsurface = NULL;
+    jobject                next_jsurface = NULL;
     ijkmp_mediacodecinfo_context *mcc    = &opaque->mcc;
 
-    prev_jsurface = opaque->jsurface;
     if (new_surface) {
-        opaque->jsurface = (*env)->NewGlobalRef(env, new_surface);
-        if (J4A_ExceptionCheck__catchAll(env) || !opaque->jsurface)
+        next_jsurface = (*env)->NewGlobalRef(env, new_surface);
+        if (J4A_ExceptionCheck__catchAll(env) || !next_jsurface) {
+            ret = AVERROR_EXTERNAL;
             goto fail;
-    } else {
-        opaque->jsurface = NULL;
+        }
     }
 
+    prev_jsurface = opaque->jsurface;
+    opaque->jsurface = next_jsurface;
     SDL_JNI_DeleteGlobalRefP(env, &prev_jsurface);
 
     if (!opaque->acodec || !mcc) {
+        ret = AVERROR(EINVAL);
         goto fail;
     }
 
     strncpy(opaque->acodec_name, mcc->codec_name, sizeof(opaque->acodec_name) / sizeof(*opaque->acodec_name));
     opaque->acodec_name[sizeof(opaque->acodec_name) / sizeof(*opaque->acodec_name) - 1] = 0;
 
-    // QUIRK: always recreate MediaCodec for reconfigure
-    opaque->quirk_reconfigure_with_new_codec = true;
     /* delaying output makes it possible to correct frame order, hopefully */
     if (0 == strncasecmp(mcc->codec_name, "OMX.TI.DUCATI1.", 15)) {
         /* this is the only acceptable value on Nexus S */
@@ -697,578 +920,497 @@ fail:
     return -1;
 }
 
-static int feed_input_buffer2(JNIEnv *env, IJKFF_Pipenode *node, int64_t timeUs, int *enqueue_count)
+static int update_codec_parameters_from_packet(
+    IJKFF_Pipenode *node, const AVPacket *packet)
 {
-    IJKFF_Pipenode_Opaque *opaque   = node->opaque;
-    FFPlayer              *ffp      = opaque->ffp;
-    IJKFF_Pipeline        *pipeline = opaque->pipeline;
-    VideoState            *is       = ffp->is;
-    Decoder               *d        = &is->viddec;
-    PacketQueue           *q        = d->queue;
-    sdl_amedia_status_t    amc_ret  = 0;
-    int                    ret      = 0;
-    ssize_t  input_buffer_index     = 0;
-    ssize_t  copy_size              = 0;
-    int64_t  time_stamp             = 0;
-    uint32_t queue_flags            = 0;
+    IJKFF_Pipenode_Opaque *opaque = node->opaque;
+    const AVCodec *codec;
+    AVCodecContext *context = NULL;
+    AVCodecParameters *new_parameters = NULL;
+    AVFrame *frame = NULL;
+    const uint8_t *new_extradata;
+    size_t new_extradata_size = 0;
+    int old_width;
+    int old_height;
+    int ret;
 
-    if (enqueue_count)
-        *enqueue_count = 0;
+    if (opaque->codecpar->codec_id != AV_CODEC_ID_H264 &&
+        opaque->codecpar->codec_id != AV_CODEC_ID_HEVC)
+        return 0;
 
-    if (d->queue->abort_request) {
-        ret = ACODEC_EXIT;
+    new_extradata = av_packet_get_side_data(
+        packet, AV_PKT_DATA_NEW_EXTRADATA, &new_extradata_size);
+    if (!new_extradata || new_extradata_size == 0)
+        return 0;
+    if (new_extradata_size > INT_MAX)
+        return AVERROR(EOVERFLOW);
+    if (opaque->codecpar->extradata &&
+        opaque->codecpar->extradata_size == (int)new_extradata_size &&
+        !memcmp(opaque->codecpar->extradata,
+                new_extradata, new_extradata_size))
+        return 0;
+
+    codec = avcodec_find_decoder(opaque->codecpar->codec_id);
+    if (!codec)
+        return AVERROR_DECODER_NOT_FOUND;
+
+    context = avcodec_alloc_context3(codec);
+    frame = av_frame_alloc();
+    if (!context || !frame) {
+        ret = AVERROR(ENOMEM);
         goto fail;
     }
 
-    if (!d->packet_pending || d->queue->serial != d->pkt_serial) {
-#if AMC_USE_AVBITSTREAM_FILTER
-#else
-        H264ConvertState convert_state = {0, 0};
-#endif
-        AVPacket pkt;
-        do {
-            if (d->queue->nb_packets == 0)
-                SDL_CondSignal(d->empty_queue_cond);
-            if (ffp_packet_queue_get_or_buffering(ffp, d->queue, &pkt, &d->pkt_serial, &d->finished) < 0) {
-                ret = -1;
-                goto fail;
-            }
-            if (ffp_is_flush_packet(&pkt) || opaque->acodec_flush_request) {
-                // request flush before lock, or never get mutex
-                opaque->acodec_flush_request = true;
-                if (SDL_AMediaCodec_isStarted(opaque->acodec)) {
-                    if (opaque->input_packet_count > 0) {
-                        // flush empty queue cause error on OMX.SEC.AVC.Decoder (Nexus S)
-                        SDL_VoutAndroid_invalidateAllBuffers(opaque->weak_vout);
-                        SDL_AMediaCodec_flush(opaque->acodec);
-                        opaque->input_packet_count = 0;
-                    }
-                    // If codec is configured in synchronous mode, codec will resume automatically
-                    // SDL_AMediaCodec_start(opaque->acodec);
-                }
-                opaque->acodec_flush_request = false;
-                d->finished = 0;
-                d->next_pts = d->start_pts;
-                d->next_pts_tb = d->start_pts_tb;
-            }
-        } while (ffp_is_flush_packet(&pkt) || d->queue->serial != d->pkt_serial);
-        av_packet_unref(&d->pkt);
-        d->pkt_temp = d->pkt = pkt;
-        d->packet_pending = 1;
+    ret = avcodec_parameters_to_context(context, opaque->codecpar);
+    if (ret < 0)
+        goto fail;
 
-        if (opaque->ffp->mediacodec_handle_resolution_change &&
-            opaque->codecpar->codec_id == AV_CODEC_ID_H264) {
-            uint8_t  *size_data      = NULL;
-            size_t    size_data_size = 0;
-            AVPacket *avpkt          = &d->pkt_temp;
-            size_data = av_packet_get_side_data(avpkt, AV_PKT_DATA_NEW_EXTRADATA, &size_data_size);
-            // minimum avcC(sps,pps) = 7
-            if (size_data && size_data_size >= 7) {
-                int             got_picture = 0;
-                AVFrame        *frame      = av_frame_alloc();
-                AVDictionary   *codec_opts = NULL;
-                const AVCodec  *codec      = opaque->decoder->avctx->codec;
-                AVCodecContext *new_avctx  = avcodec_alloc_context3(codec);
-                int change_ret = 0;
-
-                if (!new_avctx)
-                    return AVERROR(ENOMEM);
-
-                avcodec_parameters_to_context(new_avctx, opaque->codecpar);
-                av_freep(&new_avctx->extradata);
-                new_avctx->extradata = av_mallocz(size_data_size + AV_INPUT_BUFFER_PADDING_SIZE);
-                if (!new_avctx->extradata) {
-                    avcodec_free_context(&new_avctx);
-                    return AVERROR(ENOMEM);
-                }
-                memcpy(new_avctx->extradata, size_data, size_data_size);
-                new_avctx->extradata_size = size_data_size;
-
-                av_dict_set(&codec_opts, "threads", "1", 0);
-                change_ret = avcodec_open2(new_avctx, codec, &codec_opts);
-                av_dict_free(&codec_opts);
-                if (change_ret < 0) {
-                    avcodec_free_context(&new_avctx);
-                    return change_ret;
-                }
-
-                change_ret = avcodec_send_packet(new_avctx, avpkt);
-                if (change_ret >= 0) {
-                    change_ret = avcodec_receive_frame(new_avctx, frame);
-                    got_picture = change_ret == 0;
-                    if (change_ret == AVERROR(EAGAIN) || change_ret == AVERROR_EOF)
-                        change_ret = 0;
-                }
-                if (change_ret < 0) {
-                    avcodec_free_context(&new_avctx);
-                    return change_ret;
-                } else {
-                    if (opaque->codecpar->width  != new_avctx->width &&
-                        opaque->codecpar->height != new_avctx->height) {
-                        ALOGW("AV_PKT_DATA_NEW_EXTRADATA: %d x %d\n", new_avctx->width, new_avctx->height);
-                        avcodec_parameters_from_context(opaque->codecpar, new_avctx);
-                        opaque->aformat_need_recreate = true;
-                        ffpipeline_set_surface_need_reconfigure_l(pipeline, true);
-                    }
-                }
-
-                av_frame_unref(frame);
-                avcodec_free_context(&new_avctx);
-            }
-        }
-
-        if (opaque->codecpar->codec_id == AV_CODEC_ID_H264 || opaque->codecpar->codec_id == AV_CODEC_ID_HEVC) {
-            convert_h264_to_annexb(d->pkt_temp.data, d->pkt_temp.size, opaque->nal_size, &convert_state);
-            int64_t time_stamp = d->pkt_temp.pts;
-            if (!time_stamp && d->pkt_temp.dts)
-                time_stamp = d->pkt_temp.dts;
-            if (time_stamp > 0) {
-                time_stamp = av_rescale_q(time_stamp, is->video_st->time_base, AV_TIME_BASE_Q);
-            } else {
-                time_stamp = 0;
-            }
-        }
+    av_freep(&context->extradata);
+    context->extradata = av_mallocz(
+        new_extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (!context->extradata) {
+        ret = AVERROR(ENOMEM);
+        goto fail;
     }
+    memcpy(context->extradata, new_extradata, new_extradata_size);
+    context->extradata_size = (int)new_extradata_size;
+    context->thread_count = 1;
 
-    if (d->pkt_temp.data) {
-        // reconfigure surface if surface changed
-        // NULL surface cause no display
-        if (ffpipeline_is_surface_need_reconfigure_l(pipeline)) {
-            jobject new_surface = NULL;
+    ret = avcodec_open2(context, codec, NULL);
+    if (ret < 0)
+        goto fail;
 
-            // request reconfigure before lock, or never get mutex
-            ffpipeline_lock_surface(pipeline);
-            ffpipeline_set_surface_need_reconfigure_l(pipeline, false);
-            new_surface = ffpipeline_get_surface_as_global_ref_l(env, pipeline);
-            ffpipeline_unlock_surface(pipeline);
+    ret = avcodec_send_packet(context, packet);
+    if (ret >= 0)
+        ret = avcodec_receive_frame(context, frame);
+    if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
+        ret = 0;
+    if (ret < 0)
+        goto fail;
 
-            if (!opaque->aformat_need_recreate &&
-                (opaque->jsurface == new_surface ||
-                (opaque->jsurface && new_surface && (*env)->IsSameObject(env, new_surface, opaque->jsurface)))) {
-                ALOGI("%s: same surface, reuse previous surface\n", __func__);
-                J4A_DeleteGlobalRef__p(env, &new_surface);
-            } else {
-                if (d->queue->abort_request) {
-                    ret = ACODEC_EXIT;
-                    goto fail;
-                }
+    old_width = opaque->codecpar->width;
+    old_height = opaque->codecpar->height;
+    new_parameters = avcodec_parameters_alloc();
+    if (!new_parameters) {
+        ret = AVERROR(ENOMEM);
+        goto fail;
+    }
+    ret = avcodec_parameters_from_context(new_parameters, context);
+    if (ret < 0)
+        goto fail;
 
-                if (opaque->aformat_need_recreate) {
-                    ALOGI("%s: recreate aformat\n", __func__);
-                    ret = recreate_format_l(env, node);
-                    if (ret) {
-                        ALOGE("amc: recreate_format_l failed\n");
-                        goto fail;
-                    }
-                    opaque->aformat_need_recreate = false;
-                }
+    {
+        IJKFF_Pipenode_Opaque candidate = *opaque;
+        AVCodecParameters *old_parameters;
 
-                ret = reconfigure_codec_l(env, node, new_surface);
-
-                J4A_DeleteGlobalRef__p(env, &new_surface);
-
-                if (ret != 0) {
-                    ALOGE("%s: reconfigure_codec failed\n", __func__);
-                    ret = 0;
-                    goto fail;
-                }
-
-                if (q->abort_request || opaque->acodec_flush_request) {
-                    ret = 0;
-                    goto fail;
-                }
-            }
-        }
-
-        queue_flags = 0;
-        input_buffer_index = SDL_AMediaCodec_dequeueInputBuffer(opaque->acodec, timeUs);
-        if (input_buffer_index < 0) {
-            if (SDL_AMediaCodec_isInputBuffersValid(opaque->acodec)) {
-                // timeout
-                ret = 0;
-                goto fail;
-            } else {
-                // enqueue fake frame
-                queue_flags |= AMEDIACODEC__BUFFER_FLAG_FAKE_FRAME;
-                copy_size    = d->pkt_temp.size;
-            }
-        } else {
-            SDL_AMediaCodecFake_flushFakeFrames(opaque->acodec);
-
-            copy_size = SDL_AMediaCodec_writeInputData(opaque->acodec, input_buffer_index, d->pkt_temp.data, d->pkt_temp.size);
-            if (!copy_size) {
-                ALOGE("%s: SDL_AMediaCodec_getInputBuffer failed\n", __func__);
-                ret = -1;
-                goto fail;
-            }
-        }
-
-        time_stamp = d->pkt_temp.pts;
-        if (time_stamp == AV_NOPTS_VALUE && d->pkt_temp.dts != AV_NOPTS_VALUE)
-            time_stamp = d->pkt_temp.dts;
-        if (time_stamp >= 0) {
-            time_stamp = av_rescale_q(time_stamp, is->video_st->time_base, AV_TIME_BASE_Q);
-        } else {
-            time_stamp = 0;
-        }
-        // ALOGE("queueInputBuffer, %lld\n", time_stamp);
-        amc_ret = SDL_AMediaCodec_queueInputBuffer(opaque->acodec, input_buffer_index, 0, copy_size, time_stamp, queue_flags);
-        if (amc_ret != SDL_AMEDIA_OK) {
-            ALOGE("%s: SDL_AMediaCodec_getInputBuffer failed\n", __func__);
-            ret = -1;
+        candidate.codecpar = new_parameters;
+        if (configure_mediacodec_context(&candidate) < 0 ||
+            select_mediacodec_with_dolby_fallback(&candidate) < 0) {
+            ret = AVERROR_DECODER_NOT_FOUND;
             goto fail;
         }
-        // ALOGE("%s: queue %d/%d", __func__, (int)copy_size, (int)input_buffer_size);
-        opaque->input_packet_count++;
-        if (enqueue_count)
-            ++*enqueue_count;
+        resolve_codec_mime_type(&candidate);
+
+        old_parameters = opaque->codecpar;
+        opaque->codecpar = new_parameters;
+        new_parameters = NULL;
+        opaque->mcc = candidate.mcc;
+        opaque->dovi = candidate.dovi;
+        opaque->is_dolby_vision = candidate.is_dolby_vision;
+        opaque->using_dolby_vision_codec =
+            candidate.using_dolby_vision_codec;
+        opaque->using_base_layer_fallback =
+            candidate.using_base_layer_fallback;
+        avcodec_parameters_free(&old_parameters);
     }
 
-    if (copy_size < 0) {
-        d->packet_pending = 0;
-    } else {
-        d->pkt_temp.dts =
-        d->pkt_temp.pts = AV_NOPTS_VALUE;
-        if (d->pkt_temp.data) {
-            d->pkt_temp.data += copy_size;
-            d->pkt_temp.size -= copy_size;
-            if (d->pkt_temp.size <= 0)
-                d->packet_pending = 0;
-        } else {
-            // FIXME: detect if decode finished
-            // if (!got_frame) {
-                d->packet_pending = 0;
-                d->finished = d->pkt_serial;
-            // }
-        }
-    }
+    ALOGI("MediaCodec configuration changed: %dx%d -> %dx%d, "
+          "extradata=%zu bytes\n",
+          old_width, old_height,
+          opaque->codecpar->width, opaque->codecpar->height,
+          new_extradata_size);
+    opaque->aformat_need_recreate = true;
+    request_recovery(node, AMC_RECOVERY_RECREATE);
+    ret = 0;
 
 fail:
+    avcodec_parameters_free(&new_parameters);
+    av_frame_free(&frame);
+    avcodec_free_context(&context);
     return ret;
 }
 
-static int feed_input_buffer(JNIEnv *env, IJKFF_Pipenode *node, int64_t timeUs, int *enqueue_count)
+static void apply_pending_playback_rate(
+    IJKFF_Pipenode *node)
 {
-    IJKFF_Pipenode_Opaque *opaque   = node->opaque;
-    FFPlayer              *ffp      = opaque->ffp;
-    IJKFF_Pipeline        *pipeline = opaque->pipeline;
-    VideoState            *is       = ffp->is;
-    Decoder               *d        = &is->viddec;
-    PacketQueue           *q        = d->queue;
-    sdl_amedia_status_t    amc_ret  = 0;
-    int                    ret      = 0;
-    ssize_t  input_buffer_index = 0;
-    ssize_t  copy_size          = 0;
-    int64_t  time_stamp         = 0;
-    uint32_t queue_flags        = 0;
+    IJKFF_Pipenode_Opaque *opaque = node->opaque;
+    float playback_rate;
+    float frame_rate;
+    float operating_rate;
+    bool pending;
+    sdl_amedia_status_t status;
+
+    SDL_LockMutex(node->mutex);
+    pending = opaque->playback_rate_pending;
+    playback_rate = opaque->requested_playback_rate;
+    opaque->playback_rate_pending = false;
+    SDL_UnlockMutex(node->mutex);
+
+    if (!pending || SDL_Android_GetApiLevel() < IJK_API_23_M)
+        return;
+
+    frame_rate = get_source_frame_rate(opaque);
+    if (!(frame_rate > 0.0f) ||
+        !(playback_rate > 0.0f) ||
+        playback_rate > FLT_MAX / frame_rate)
+        return;
+    operating_rate = frame_rate * playback_rate;
+
+    SDL_LockMutex(opaque->acodec_mutex);
+    status = opaque->acodec && SDL_AMediaCodec_isStarted(opaque->acodec)
+               ? SDL_AMediaCodec_setParameterFloat(
+                     opaque->acodec,
+                     AMEDIAFORMAT_KEY_OPERATING_RATE,
+                     operating_rate)
+               : SDL_AMEDIA_ERROR_INVALID_OBJECT;
+    SDL_UnlockMutex(opaque->acodec_mutex);
+
+    if (status != SDL_AMEDIA_OK) {
+        ALOGW("MediaCodec operating-rate update failed (%d); "
+              "recreating codec with rate %.3f\n",
+              status, operating_rate);
+        opaque->aformat_need_recreate = true;
+        request_recovery(node, AMC_RECOVERY_RECREATE);
+    }
+}
+
+static int process_codec_control(
+    JNIEnv *env, IJKFF_Pipenode *node, bool concurrent_output)
+{
+    IJKFF_Pipenode_Opaque *opaque = node->opaque;
+    IJKFF_Pipeline *pipeline = opaque->pipeline;
+    PacketQueue *queue = opaque->decoder->queue;
+    AMCRecoveryAction action = take_recovery_request(node);
+    jobject new_surface = NULL;
+    bool surface_requested;
+    bool same_surface;
+    bool recreate;
+    int ret = 0;
+
+    ffpipeline_lock_surface(pipeline);
+    surface_requested = ffpipeline_is_surface_need_reconfigure_l(pipeline);
+    if (surface_requested)
+        ffpipeline_set_surface_need_reconfigure_l(pipeline, false);
+    if (surface_requested || action != AMC_RECOVERY_NONE ||
+        opaque->aformat_need_recreate) {
+        new_surface = ffpipeline_get_surface_as_global_ref_l(env, pipeline);
+    }
+    ffpipeline_unlock_surface(pipeline);
+
+    if (!surface_requested && action == AMC_RECOVERY_NONE &&
+        !opaque->aformat_need_recreate)
+        return 0;
+
+    same_surface = (!opaque->jsurface && !new_surface) ||
+                   (opaque->jsurface && new_surface &&
+                    (*env)->IsSameObject(
+                        env, opaque->jsurface, new_surface));
+    if (J4A_ExceptionCheck__catchAll(env)) {
+        ret = AVERROR_EXTERNAL;
+        goto done;
+    }
+
+    recreate = action == AMC_RECOVERY_RECREATE ||
+               opaque->aformat_need_recreate ||
+               (surface_requested && !same_surface);
+    if (!recreate && action == AMC_RECOVERY_NONE)
+        goto done;
+
+    opaque->acodec_control_in_progress = true;
+    SDL_LockMutex(opaque->acodec_mutex);
+
+    if (!recreate && action == AMC_RECOVERY_FLUSH) {
+        if (opaque->acodec &&
+            SDL_AMediaCodec_isStarted(opaque->acodec) &&
+            opaque->input_packet_count > 0) {
+            SDL_VoutAndroid_invalidateAllBuffers(opaque->weak_vout);
+            if (SDL_AMediaCodec_flush(opaque->acodec) != SDL_AMEDIA_OK)
+                recreate = true;
+        }
+        opaque->input_packet_count = 0;
+    }
+
+    if (recreate) {
+        if (opaque->aformat_need_recreate) {
+            ret = recreate_format_l(env, node);
+            if (ret < 0)
+                goto unlock;
+            opaque->aformat_need_recreate = false;
+        }
+        ret = reconfigure_codec_l(env, node, new_surface);
+        if (ret < 0)
+            goto unlock;
+        opaque->input_packet_count = 0;
+    }
+
+    opaque->waiting_for_keyframe = true;
+
+unlock:
+    opaque->acodec_control_in_progress = false;
+    SDL_CondBroadcast(opaque->acodec_cond);
+    SDL_UnlockMutex(opaque->acodec_mutex);
+
+    if (ret == 0 && recreate && concurrent_output) {
+        SDL_LockMutex(opaque->acodec_first_dequeue_output_mutex);
+        while (!queue->abort_request &&
+               opaque->acodec_first_dequeue_output_request) {
+            SDL_CondWaitTimeout(
+                opaque->acodec_first_dequeue_output_cond,
+                opaque->acodec_first_dequeue_output_mutex,
+                100);
+        }
+        SDL_UnlockMutex(opaque->acodec_first_dequeue_output_mutex);
+    }
+
+done:
+    J4A_DeleteGlobalRef__p(env, &new_surface);
+    return ret;
+}
+
+static int feed_input_buffer_common(
+    JNIEnv *env,
+    IJKFF_Pipenode *node,
+    int64_t timeout_us,
+    int *enqueue_count,
+    bool concurrent_output)
+{
+    IJKFF_Pipenode_Opaque *opaque = node->opaque;
+    FFPlayer *ffp = opaque->ffp;
+    VideoState *is = ffp->is;
+    Decoder *decoder = &is->viddec;
+    PacketQueue *queue = decoder->queue;
+    ssize_t input_buffer_index;
+    ssize_t copy_size;
+    int64_t timestamp;
+    int ret;
 
     if (enqueue_count)
         *enqueue_count = 0;
+    if (queue->abort_request)
+        return ACODEC_EXIT;
 
-    if (d->queue->abort_request) {
-        ret = 0;
-        goto fail;
-    }
+    apply_pending_playback_rate(node);
+    ret = process_codec_control(env, node, concurrent_output);
+    if (ret < 0)
+        return ret;
 
-    if (!d->packet_pending || d->queue->serial != d->pkt_serial) {
-#if AMC_USE_AVBITSTREAM_FILTER
-#else
-        H264ConvertState convert_state = {0, 0};
-#endif
-        AVPacket pkt;
+    if (!decoder->packet_pending ||
+        queue->serial != decoder->pkt_serial) {
+        AVPacket packet = {0};
+
         do {
-            if (d->queue->nb_packets == 0)
-                SDL_CondSignal(d->empty_queue_cond);
-            if (ffp_packet_queue_get_or_buffering(ffp, d->queue, &pkt, &d->pkt_serial, &d->finished) < 0) {
-                ret = -1;
-                goto fail;
+            if (queue->nb_packets == 0)
+                SDL_CondSignal(decoder->empty_queue_cond);
+            if (ffp_packet_queue_get_or_buffering(
+                    ffp, queue, &packet,
+                    &decoder->pkt_serial,
+                    &decoder->finished) < 0)
+                return ACODEC_EXIT;
+
+            if (ffp_is_flush_packet(&packet)) {
+                av_packet_unref(&packet);
+                av_packet_unref(&decoder->pkt);
+                memset(&decoder->pkt_temp, 0, sizeof(decoder->pkt_temp));
+                decoder->packet_pending = 0;
+                decoder->finished = 0;
+                decoder->next_pts = decoder->start_pts;
+                decoder->next_pts_tb = decoder->start_pts_tb;
+                opaque->packet_retry_count = 0;
+                request_recovery(node, AMC_RECOVERY_FLUSH);
+                ret = process_codec_control(
+                    env, node, concurrent_output);
+                if (ret < 0)
+                    return ret;
+                if (queue->abort_request)
+                    return ACODEC_EXIT;
+                continue;
             }
-            if (ffp_is_flush_packet(&pkt) || opaque->acodec_flush_request) {
-                // request flush before lock, or never get mutex
-                opaque->acodec_flush_request = true;
-                SDL_LockMutex(opaque->acodec_mutex);
-                if (SDL_AMediaCodec_isStarted(opaque->acodec)) {
-                    if (opaque->input_packet_count > 0) {
-                        // flush empty queue cause error on OMX.SEC.AVC.Decoder (Nexus S)
-                        SDL_VoutAndroid_invalidateAllBuffers(opaque->weak_vout);
-                        SDL_AMediaCodec_flush(opaque->acodec);
-                        opaque->input_packet_count = 0;
-                    }
-                    // If codec is configured in synchronous mode, codec will resume automatically
-                    // SDL_AMediaCodec_start(opaque->acodec);
-                }
-                opaque->acodec_flush_request = false;
-                SDL_CondSignal(opaque->acodec_cond);
-                SDL_UnlockMutex(opaque->acodec_mutex);
-                d->finished = 0;
-                d->next_pts = d->start_pts;
-                d->next_pts_tb = d->start_pts_tb;
+
+            if (queue->serial != decoder->pkt_serial) {
+                av_packet_unref(&packet);
+                continue;
             }
-        } while (ffp_is_flush_packet(&pkt) || d->queue->serial != d->pkt_serial);
-        av_packet_unref(&d->pkt);
-        d->pkt_temp = d->pkt = pkt;
-        d->packet_pending = 1;
+            break;
+        } while (1);
 
-        if (opaque->ffp->mediacodec_handle_resolution_change &&
-            opaque->codecpar->codec_id == AV_CODEC_ID_H264) {
-            uint8_t  *size_data      = NULL;
-            size_t    size_data_size = 0;
-            AVPacket *avpkt          = &d->pkt_temp;
-            size_data = av_packet_get_side_data(avpkt, AV_PKT_DATA_NEW_EXTRADATA, &size_data_size);
-            // minimum avcC(sps,pps) = 7
-            if (size_data && size_data_size >= 7) {
-                int             got_picture = 0;
-                AVFrame        *frame      = av_frame_alloc();
-                AVDictionary   *codec_opts = NULL;
-                const AVCodec  *codec      = opaque->decoder->avctx->codec;
-                AVCodecContext *new_avctx  = avcodec_alloc_context3(codec);
-                int change_ret = 0;
-                if (!new_avctx)
-                    return AVERROR(ENOMEM);
+        av_packet_unref(&decoder->pkt);
+        decoder->pkt = packet;
+        decoder->pkt_temp = decoder->pkt;
+        decoder->packet_pending = 1;
+        opaque->packet_retry_count = 0;
 
-                avcodec_parameters_to_context(new_avctx, opaque->codecpar);
-                av_freep(&new_avctx->extradata);
-                new_avctx->extradata = av_mallocz(size_data_size + AV_INPUT_BUFFER_PADDING_SIZE);
-                if (!new_avctx->extradata) {
-                    avcodec_free_context(&new_avctx);
-                    return AVERROR(ENOMEM);
-                }
-                memcpy(new_avctx->extradata, size_data, size_data_size);
-                new_avctx->extradata_size = size_data_size;
+        if (decoder->pkt.flags & AV_PKT_FLAG_CORRUPT) {
+            ALOGW("MediaCodec: dropping corrupt packet and flushing decoder\n");
+            decoder->packet_pending = 0;
+            request_recovery(node, AMC_RECOVERY_FLUSH);
+            ret = process_codec_control(
+                env, node, concurrent_output);
+            return ret < 0 ? ret : 0;
+        }
 
-                av_dict_set(&codec_opts, "threads", "1", 0);
-                change_ret = avcodec_open2(new_avctx, codec, &codec_opts);
-                av_dict_free(&codec_opts);
-                if (change_ret < 0) {
-                    avcodec_free_context(&new_avctx);
-                    return change_ret;
-                }
+        ret = update_codec_parameters_from_packet(
+            node, &decoder->pkt);
+        if (ret < 0) {
+            ALOGW("MediaCodec: rejecting invalid configuration packet (%d)\n",
+                  ret);
+            decoder->packet_pending = 0;
+            request_recovery(node, AMC_RECOVERY_FLUSH);
+            ret = process_codec_control(
+                env, node, concurrent_output);
+            return ret < 0 ? ret : 0;
+        }
 
-                change_ret = avcodec_send_packet(new_avctx, avpkt);
-                if (change_ret >= 0) {
-                    change_ret = avcodec_receive_frame(new_avctx, frame);
-                    got_picture = change_ret == 0;
-                    if (change_ret == AVERROR(EAGAIN) || change_ret == AVERROR_EOF)
-                        change_ret = 0;
-                }
-                if (change_ret < 0) {
-                    avcodec_free_context(&new_avctx);
-                    return change_ret;
-                } else {
-                    if (opaque->codecpar->width  != new_avctx->width &&
-                        opaque->codecpar->height != new_avctx->height) {
-                        ALOGW("AV_PKT_DATA_NEW_EXTRADATA: %d x %d\n", new_avctx->width, new_avctx->height);
-                        avcodec_parameters_from_context(opaque->codecpar, new_avctx);
-                        opaque->aformat_need_recreate = true;
-                        ffpipeline_set_surface_need_reconfigure_l(pipeline, true);
-                    }
-                }
+        ret = process_codec_control(env, node, concurrent_output);
+        if (ret < 0)
+            return ret;
 
-                av_frame_unref(frame);
-                avcodec_free_context(&new_avctx);
+        if (opaque->waiting_for_keyframe &&
+            !(decoder->pkt.flags & AV_PKT_FLAG_KEY)) {
+            decoder->packet_pending = 0;
+            return 0;
+        }
+        if (decoder->pkt.flags & AV_PKT_FLAG_KEY)
+            opaque->waiting_for_keyframe = false;
+
+        if (opaque->codecpar->codec_id == AV_CODEC_ID_H264 ||
+            opaque->codecpar->codec_id == AV_CODEC_ID_HEVC) {
+            ret = convert_packet_to_annexb(
+                &decoder->pkt, opaque->nal_size);
+            if (ret < 0) {
+                ALOGW("MediaCodec: malformed length-prefixed packet (%d)\n",
+                      ret);
+                decoder->packet_pending = 0;
+                request_recovery(node, AMC_RECOVERY_FLUSH);
+                ret = process_codec_control(
+                    env, node, concurrent_output);
+                return ret < 0 ? ret : 0;
             }
+            decoder->pkt_temp = decoder->pkt;
         }
-
-#if AMC_USE_AVBITSTREAM_FILTER
-        // d->pkt_temp->data could be allocated by av_bitstream_filter_filter
-        if (d->bfsc_ret > 0) {
-            if (d->bfsc_data)
-                av_freep(&d->bfsc_data);
-            d->bfsc_ret = 0;
-        }
-        d->bfsc_ret =
-            av_bitstream_filter_filter(opaque->bsfc, opaque->avctx, NULL, &d->pkt_temp.data, &d->pkt_temp.size,
-                                       d->pkt.data, d->pkt.size, d->pkt.flags & AV_PKT_FLAG_KEY);
-        if (d->bfsc_ret > 0) {
-            d->bfsc_data = d->pkt_temp.data;
-        } else if (d->bfsc_ret < 0) {
-            ALOGE("%s: av_bitstream_filter_filter failed\n", __func__);
-            ret = -1;
-            goto fail;
-        }
-
-        if (d->pkt_temp.size == d->pkt.size + opaque->avctx->extradata_size) {
-            d->pkt_temp.data += opaque->avctx->extradata_size;
-            d->pkt_temp.size  = d->pkt.size;
-        }
-
-        AMCTRACE("bsfc->filter(%d): %p[%d] -> %p[%d]", d->bfsc_ret, d->pkt.data, (int)d->pkt.size, d->pkt_temp.data, (int)d->pkt_temp.size);
-#else
-#if 0
-        AMCTRACE("raw [%d][%d] %02x%02x%02x%02x%02x%02x%02x%02x", (int)d->pkt_temp.size,
-            (int)opaque->nal_size,
-            d->pkt_temp.data[0],
-            d->pkt_temp.data[1],
-            d->pkt_temp.data[2],
-            d->pkt_temp.data[3],
-            d->pkt_temp.data[4],
-            d->pkt_temp.data[5],
-            d->pkt_temp.data[6],
-            d->pkt_temp.data[7]);
-#endif
-        if (opaque->codecpar->codec_id == AV_CODEC_ID_H264 || opaque->codecpar->codec_id == AV_CODEC_ID_HEVC) {
-            convert_h264_to_annexb(d->pkt_temp.data, d->pkt_temp.size, opaque->nal_size, &convert_state);
-            int64_t time_stamp = d->pkt_temp.pts;
-            if (!time_stamp && d->pkt_temp.dts)
-                time_stamp = d->pkt_temp.dts;
-            if (time_stamp > 0) {
-                time_stamp = av_rescale_q(time_stamp, is->video_st->time_base, AV_TIME_BASE_Q);
-            } else {
-                time_stamp = 0;
-            }
-        }
-#if 0
-        AMCTRACE("input[%d][%d][%lld,%lld (%d, %d) -> %lld] %02x%02x%02x%02x%02x%02x%02x%02x", (int)d->pkt_temp.size,
-            (int)opaque->nal_size,
-            (int64_t)d->pkt_temp.pts,
-            (int64_t)d->pkt_temp.dts,
-            (int)is->video_st->time_base.num,
-            (int)is->video_st->time_base.den,
-            (int64_t)time_stamp,
-            d->pkt_temp.data[0],
-            d->pkt_temp.data[1],
-            d->pkt_temp.data[2],
-            d->pkt_temp.data[3],
-            d->pkt_temp.data[4],
-            d->pkt_temp.data[5],
-            d->pkt_temp.data[6],
-            d->pkt_temp.data[7]);
-#endif
-#endif
-    }
-
-    if (d->pkt_temp.data) {
-        // reconfigure surface if surface changed
-        // NULL surface cause no display
-        if (ffpipeline_is_surface_need_reconfigure_l(pipeline)) {
-            jobject new_surface = NULL;
-
-            // request reconfigure before lock, or never get mutex
-            ffpipeline_lock_surface(pipeline);
-            ffpipeline_set_surface_need_reconfigure_l(pipeline, false);
-            new_surface = ffpipeline_get_surface_as_global_ref_l(env, pipeline);
-            ffpipeline_unlock_surface(pipeline);
-
-            if (!opaque->aformat_need_recreate &&
-                (opaque->jsurface == new_surface ||
-                (opaque->jsurface && new_surface && (*env)->IsSameObject(env, new_surface, opaque->jsurface)))) {
-                ALOGI("%s: same surface, reuse previous surface\n", __func__);
-                J4A_DeleteGlobalRef__p(env, &new_surface);
-            } else {
-                if (opaque->aformat_need_recreate) {
-                    ALOGI("%s: recreate aformat\n", __func__);
-                    ret = recreate_format_l(env, node);
-                    if (ret) {
-                        ALOGE("amc: recreate_format_l failed\n");
-                        goto fail;
-                    }
-                    opaque->aformat_need_recreate = false;
-                }
-
-                opaque->acodec_reconfigure_request = true;
-                SDL_LockMutex(opaque->acodec_mutex);
-                ret = reconfigure_codec_l(env, node, new_surface);
-                opaque->acodec_reconfigure_request = false;
-                SDL_CondSignal(opaque->acodec_cond);
-                SDL_UnlockMutex(opaque->acodec_mutex);
-
-                J4A_DeleteGlobalRef__p(env, &new_surface);
-
-                if (ret != 0) {
-                    ALOGE("%s: reconfigure_codec failed\n", __func__);
-                    ret = 0;
-                    goto fail;
-                }
-
-                SDL_LockMutex(opaque->acodec_first_dequeue_output_mutex);
-                while (!q->abort_request &&
-                    !opaque->acodec_reconfigure_request &&
-                    !opaque->acodec_flush_request &&
-                    opaque->acodec_first_dequeue_output_request) {
-                    SDL_CondWaitTimeout(opaque->acodec_first_dequeue_output_cond, opaque->acodec_first_dequeue_output_mutex, 100);
-                }
-                SDL_UnlockMutex(opaque->acodec_first_dequeue_output_mutex);
-
-                if (q->abort_request || opaque->acodec_reconfigure_request || opaque->acodec_flush_request) {
-                    ret = 0;
-                    goto fail;
-                }
-            }
-        }
-
-#if 0
-        // no need to decode without surface
-        if (!opaque->jsurface) {
-            ret = amc_decode_picture_fake(node, 1000);
-            goto fail;
-        }
-#endif
-
-        queue_flags = 0;
-        input_buffer_index = SDL_AMediaCodec_dequeueInputBuffer(opaque->acodec, timeUs);
-        if (input_buffer_index < 0) {
-            if (SDL_AMediaCodec_isInputBuffersValid(opaque->acodec)) {
-                // timeout
-                ret = 0;
-                goto fail;
-            } else {
-                // enqueue fake frame
-                queue_flags |= AMEDIACODEC__BUFFER_FLAG_FAKE_FRAME;
-                copy_size    = d->pkt_temp.size;
-            }
-        } else {
-            SDL_AMediaCodecFake_flushFakeFrames(opaque->acodec);
-
-            copy_size = SDL_AMediaCodec_writeInputData(opaque->acodec, input_buffer_index, d->pkt_temp.data, d->pkt_temp.size);
-            if (!copy_size) {
-                ALOGE("%s: SDL_AMediaCodec_getInputBuffer failed\n", __func__);
-                ret = -1;
-                goto fail;
-            }
-        }
-
-        time_stamp = d->pkt_temp.pts;
-        if (time_stamp == AV_NOPTS_VALUE && d->pkt_temp.dts != AV_NOPTS_VALUE)
-            time_stamp = d->pkt_temp.dts;
-        if (time_stamp >= 0) {
-            time_stamp = av_rescale_q(time_stamp, is->video_st->time_base, AV_TIME_BASE_Q);
-        } else {
-            time_stamp = 0;
-        }
-        // ALOGE("queueInputBuffer, %lld\n", time_stamp);
-        amc_ret = SDL_AMediaCodec_queueInputBuffer(opaque->acodec, input_buffer_index, 0, copy_size, time_stamp, queue_flags);
-        if (amc_ret != SDL_AMEDIA_OK) {
-            ALOGE("%s: SDL_AMediaCodec_getInputBuffer failed\n", __func__);
-            ret = -1;
-            goto fail;
-        }
-        // ALOGE("%s: queue %d/%d", __func__, (int)copy_size, (int)input_buffer_size);
-        opaque->input_packet_count++;
-        if (enqueue_count)
-            ++*enqueue_count;
-    }
-
-    if (copy_size < 0) {
-        d->packet_pending = 0;
     } else {
-        d->pkt_temp.dts =
-        d->pkt_temp.pts = AV_NOPTS_VALUE;
-        if (d->pkt_temp.data) {
-            d->pkt_temp.data += copy_size;
-            d->pkt_temp.size -= copy_size;
-            if (d->pkt_temp.size <= 0)
-                d->packet_pending = 0;
-        } else {
-            // FIXME: detect if decode finished
-            // if (!got_frame) {
-                d->packet_pending = 0;
-                d->finished = d->pkt_serial;
-            // }
+        if (opaque->waiting_for_keyframe &&
+            !(decoder->pkt.flags & AV_PKT_FLAG_KEY)) {
+            decoder->packet_pending = 0;
+            return 0;
         }
+        if (decoder->pkt.flags & AV_PKT_FLAG_KEY)
+            opaque->waiting_for_keyframe = false;
     }
 
-fail:
-    return ret;
+    if (!decoder->pkt_temp.data || decoder->pkt_temp.size <= 0) {
+        decoder->packet_pending = 0;
+        decoder->finished = decoder->pkt_serial;
+        return 0;
+    }
+
+    ret = process_codec_control(env, node, concurrent_output);
+    if (ret < 0)
+        return ret;
+
+    input_buffer_index = SDL_AMediaCodec_dequeueInputBuffer(
+        opaque->acodec, timeout_us);
+    if (input_buffer_index < 0) {
+        if (SDL_AMediaCodec_isInputBuffersValid(opaque->acodec))
+            return 0;
+
+        if (opaque->packet_retry_count++ > 0)
+            return AVERROR_EXTERNAL;
+        ALOGW("MediaCodec input dequeue failed; recreating decoder\n");
+        request_recovery(node, AMC_RECOVERY_RECREATE);
+        return 0;
+    }
+
+    SDL_AMediaCodecFake_flushFakeFrames(opaque->acodec);
+    copy_size = SDL_AMediaCodec_writeInputData(
+        opaque->acodec,
+        input_buffer_index,
+        decoder->pkt_temp.data,
+        decoder->pkt_temp.size);
+    if (copy_size == -ENOSPC) {
+        if (opaque->packet_retry_count++ > 0)
+            return AVERROR(ENOSPC);
+        ret = reserve_input_size(
+            opaque, decoder->pkt_temp.size);
+        if (ret < 0)
+            return ret;
+        ALOGW("MediaCodec input buffer too small for %d-byte access unit; "
+              "recreating with max-input-size=%d\n",
+              decoder->pkt_temp.size,
+              opaque->max_input_size);
+        request_recovery(node, AMC_RECOVERY_RECREATE);
+        return 0;
+    }
+    if (copy_size < 0 ||
+        copy_size != decoder->pkt_temp.size) {
+        if (opaque->packet_retry_count++ > 0)
+            return copy_size < 0 ? (int)copy_size : AVERROR(EIO);
+        ALOGW("MediaCodec input write failed (%zd); recreating decoder\n",
+              copy_size);
+        request_recovery(node, AMC_RECOVERY_RECREATE);
+        return 0;
+    }
+
+    timestamp = decoder->pkt_temp.pts;
+    if (timestamp == AV_NOPTS_VALUE &&
+        decoder->pkt_temp.dts != AV_NOPTS_VALUE)
+        timestamp = decoder->pkt_temp.dts;
+    timestamp = timestamp >= 0
+                  ? av_rescale_q(
+                        timestamp,
+                        is->video_st->time_base,
+                        AV_TIME_BASE_Q)
+                  : 0;
+
+    if (SDL_AMediaCodec_queueInputBuffer(
+            opaque->acodec,
+            input_buffer_index,
+            0,
+            copy_size,
+            timestamp,
+            0) != SDL_AMEDIA_OK) {
+        if (opaque->packet_retry_count++ > 0)
+            return AVERROR_EXTERNAL;
+        ALOGW("MediaCodec input queue failed; recreating decoder\n");
+        request_recovery(node, AMC_RECOVERY_RECREATE);
+        return 0;
+    }
+
+    opaque->input_packet_count++;
+    opaque->packet_retry_count = 0;
+    decoder->packet_pending = 0;
+    if (enqueue_count)
+        ++*enqueue_count;
+    return 0;
+}
+
+static int feed_input_buffer2(
+    JNIEnv *env,
+    IJKFF_Pipenode *node,
+    int64_t timeout_us,
+    int *enqueue_count)
+{
+    return feed_input_buffer_common(
+        env, node, timeout_us, enqueue_count, false);
+}
+
+static int feed_input_buffer(
+    JNIEnv *env,
+    IJKFF_Pipenode *node,
+    int64_t timeout_us,
+    int *enqueue_count)
+{
+    return feed_input_buffer_common(
+        env, node, timeout_us, enqueue_count, true);
 }
 
 static int enqueue_thread_func(void *arg)
@@ -1297,7 +1439,12 @@ static int enqueue_thread_func(void *arg)
 
     ret = 0;
 fail:
-    SDL_AMediaCodecFake_abort(opaque->acodec);
+    if (ret != 0) {
+        opaque->fatal_error = ret;
+        opaque->abort = true;
+    }
+    if (opaque->acodec)
+        SDL_AMediaCodecFake_abort(opaque->acodec);
     ALOGI("MediaCodec: %s: exit: %d", __func__, ret);
     return ret;
 }
@@ -1401,10 +1548,10 @@ static int drain_output_buffer_l(JNIEnv *env, IJKFF_Pipenode *node, int64_t time
         AMCTRACE("AMEDIACODEC__INFO_TRY_AGAIN_LATER\n");
         // continue;
     } else if (output_buffer_index < 0) {
-        SDL_LockMutex(opaque->any_input_mutex);
-        SDL_CondWaitTimeout(opaque->any_input_cond, opaque->any_input_mutex, 1000);
-        SDL_UnlockMutex(opaque->any_input_mutex);
-
+        ALOGW("MediaCodec output dequeue failed (%zd); "
+              "requesting decoder recreation\n",
+              output_buffer_index);
+        request_recovery(node, AMC_RECOVERY_RECREATE);
         goto done;
     } else if (output_buffer_index >= 0) {
         ffp->stat.vdps = SDL_SpeedSamplerAdd(&opaque->sampler, FFP_SHOW_VDPS_MEDIACODEC, "vdps[MediaCodec]");
@@ -1575,6 +1722,10 @@ static int drain_output_buffer2_l(JNIEnv *env, IJKFF_Pipenode *node, int64_t tim
         return 0;
         // continue;
     } else if (output_buffer_index < 0) {
+        ALOGW("MediaCodec output dequeue failed (%zd); "
+              "requesting decoder recreation\n",
+              output_buffer_index);
+        request_recovery(node, AMC_RECOVERY_RECREATE);
         return 0;
     } else if (output_buffer_index >= 0) {
         ffp->stat.vdps = SDL_SpeedSamplerAdd(&opaque->sampler, FFP_SHOW_VDPS_MEDIACODEC, "vdps[MediaCodec]");
@@ -1652,9 +1803,8 @@ static int drain_output_buffer(JNIEnv *env, IJKFF_Pipenode *node, int64_t timeUs
     IJKFF_Pipenode_Opaque *opaque = node->opaque;
     SDL_LockMutex(opaque->acodec_mutex);
 
-    if (opaque->acodec_flush_request || opaque->acodec_reconfigure_request) {
-        // TODO: invalid picture here?
-        // let feed_input_buffer() get mutex
+    while (opaque->acodec_control_in_progress &&
+           !opaque->decoder->queue->abort_request) {
         SDL_CondWaitTimeout(opaque->acodec_cond, opaque->acodec_mutex, 100);
     }
 
@@ -1670,8 +1820,6 @@ static void func_destroy(IJKFF_Pipenode *node)
 
     IJKFF_Pipenode_Opaque *opaque = node->opaque;
 
-    SDL_DestroyCondP(&opaque->any_input_cond);
-    SDL_DestroyMutexP(&opaque->any_input_mutex);
     SDL_DestroyCondP(&opaque->acodec_cond);
     SDL_DestroyMutexP(&opaque->acodec_mutex);
     SDL_DestroyCondP(&opaque->acodec_first_dequeue_output_cond);
@@ -1680,15 +1828,6 @@ static void func_destroy(IJKFF_Pipenode *node)
     SDL_AMediaCodec_decreaseReferenceP(&opaque->acodec);
     SDL_AMediaFormat_deleteP(&opaque->input_aformat);
     SDL_AMediaFormat_deleteP(&opaque->output_aformat);
-
-#if AMC_USE_AVBITSTREAM_FILTER
-    av_freep(&opaque->orig_extradata);
-
-    if (opaque->bsfc) {
-        av_bitstream_filter_close(opaque->bsfc);
-        opaque->bsfc = NULL;
-    }
-#endif
 
     avcodec_parameters_free(&opaque->codecpar);
 
@@ -1791,9 +1930,15 @@ static int func_run_sync_loop(IJKFF_Pipenode *node) {
     if (!frame)
         goto fail;
 
-    while (!q->abort_request) {
+    while (!q->abort_request && !opaque->abort) {
         ret = drain_output_buffer2(env, node, AMC_SYNC_OUTPUT_TIMEOUT_US, &dequeue_count, frame, frame_rate);
+        if (ret == ACODEC_EXIT)
+            break;
+        if (ret < 0 && ret != ACODEC_RETRY)
+            break;
         ret = feed_input_buffer2(env, node, AMC_SYNC_INPUT_TIMEOUT_US, &enqueue_count);
+        if (ret != 0)
+            break;
     }
 
 fail:
@@ -1809,7 +1954,8 @@ fail:
     if (opaque->acodec) {
         SDL_VoutAndroid_invalidateAllBuffers(opaque->weak_vout);
     }
-    SDL_AMediaCodec_stop(opaque->acodec);
+    if (opaque->acodec)
+        SDL_AMediaCodec_stop(opaque->acodec);
     SDL_AMediaCodec_decreaseReferenceP(&opaque->acodec);
     ALOGI("MediaCodec: %s: exit: %d", __func__, ret);
     return ret;
@@ -1852,7 +1998,7 @@ static int func_run_sync(IJKFF_Pipenode *node)
         goto fail;
     }
 
-    while (!q->abort_request) {
+    while (!q->abort_request && !opaque->abort) {
         int64_t timeUs = opaque->acodec_first_dequeue_output_request ? 0 : AMC_OUTPUT_TIMEOUT_US;
         got_frame = 0;
         ret = drain_output_buffer(env, node, timeUs, &dequeue_count, frame, &got_frame);
@@ -1905,11 +2051,16 @@ static int func_run_sync(IJKFF_Pipenode *node)
         }
     }
 
+    if (opaque->fatal_error)
+        ret = opaque->fatal_error;
+
 fail:
     av_frame_free(&frame);
     opaque->abort = true;
-    SDL_WaitThread(opaque->enqueue_thread, NULL);
-    SDL_AMediaCodecFake_abort(opaque->acodec);
+    if (opaque->enqueue_thread)
+        SDL_WaitThread(opaque->enqueue_thread, NULL);
+    if (opaque->acodec)
+        SDL_AMediaCodecFake_abort(opaque->acodec);
     if (opaque->n_buf_out) {
         free(opaque->amc_buf_out);
         opaque->n_buf_out = 0;
@@ -1922,7 +2073,8 @@ fail:
         SDL_LockMutex(opaque->acodec_mutex);
         SDL_UnlockMutex(opaque->acodec_mutex);
     }
-    SDL_AMediaCodec_stop(opaque->acodec);
+    if (opaque->acodec)
+        SDL_AMediaCodec_stop(opaque->acodec);
     SDL_AMediaCodec_decreaseReferenceP(&opaque->acodec);
     ALOGI("MediaCodec: %s: exit: %d", __func__, ret);
     return ret;
@@ -1935,13 +2087,10 @@ fallback_to_ffplay:
 
 static int func_flush(IJKFF_Pipenode *node)
 {
-    IJKFF_Pipenode_Opaque *opaque   = node->opaque;
-
-    if (!opaque)
+    if (!node || !node->opaque)
         return -1;
 
-    opaque->acodec_flush_request = true;
-
+    request_recovery(node, AMC_RECOVERY_FLUSH);
     return 0;
 }
 
@@ -2044,19 +2193,22 @@ IJKFF_Pipenode *ffpipenode_init_decoder_from_android_mediacodec(FFPlayer *ffp, I
         node->func_run_sync = func_run_sync;
     }
     node->func_flush    = func_flush;
+    node->func_set_playback_rate = func_set_playback_rate;
     opaque->pipeline    = pipeline;
     opaque->ffp         = ffp;
     opaque->decoder     = &is->viddec;
     opaque->weak_vout   = vout;
+    opaque->requested_playback_rate = ffp->pf_playback_rate > 0.0f
+                                        ? ffp->pf_playback_rate : 1.0f;
 
     opaque->acodec_mutex                      = SDL_CreateMutex();
     opaque->acodec_cond                       = SDL_CreateCond();
     opaque->acodec_first_dequeue_output_mutex = SDL_CreateMutex();
     opaque->acodec_first_dequeue_output_cond  = SDL_CreateCond();
-    opaque->any_input_mutex                   = SDL_CreateMutex();
-    opaque->any_input_cond                    = SDL_CreateCond();
 
-    if (!opaque->acodec_cond || !opaque->acodec_cond || !opaque->acodec_first_dequeue_output_mutex || !opaque->acodec_first_dequeue_output_cond) {
+    if (!opaque->acodec_mutex || !opaque->acodec_cond ||
+        !opaque->acodec_first_dequeue_output_mutex ||
+        !opaque->acodec_first_dequeue_output_cond) {
         ALOGE("%s:open_video_decoder: SDL_CreateCond() failed\n", __func__);
         goto fail;
     }
@@ -2111,10 +2263,13 @@ IJKFF_Pipenode *ffpipenode_create_video_decoder_from_android_mediacodec(FFPlayer
         node->func_run_sync = func_run_sync;
     }
     node->func_flush    = func_flush;
+    node->func_set_playback_rate = func_set_playback_rate;
     opaque->pipeline    = pipeline;
     opaque->ffp         = ffp;
     opaque->decoder     = &is->viddec;
     opaque->weak_vout   = vout;
+    opaque->requested_playback_rate = ffp->pf_playback_rate > 0.0f
+                                        ? ffp->pf_playback_rate : 1.0f;
 
     opaque->codecpar = avcodec_parameters_alloc();
     if (!opaque->codecpar)
@@ -2136,10 +2291,10 @@ IJKFF_Pipenode *ffpipenode_create_video_decoder_from_android_mediacodec(FFPlayer
     opaque->acodec_cond                       = SDL_CreateCond();
     opaque->acodec_first_dequeue_output_mutex = SDL_CreateMutex();
     opaque->acodec_first_dequeue_output_cond  = SDL_CreateCond();
-    opaque->any_input_mutex                   = SDL_CreateMutex();
-    opaque->any_input_cond                    = SDL_CreateCond();
 
-    if (!opaque->acodec_cond || !opaque->acodec_cond || !opaque->acodec_first_dequeue_output_mutex || !opaque->acodec_first_dequeue_output_cond) {
+    if (!opaque->acodec_mutex || !opaque->acodec_cond ||
+        !opaque->acodec_first_dequeue_output_mutex ||
+        !opaque->acodec_first_dequeue_output_cond) {
         ALOGE("%s:open_video_decoder: SDL_CreateCond() failed\n", __func__);
         goto fail;
     }

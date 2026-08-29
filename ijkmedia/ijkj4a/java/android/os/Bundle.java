@@ -8,6 +8,7 @@ public class Bundle {
 
     public int  getInt(String key, int defaultValue);
     public void putInt(String key, int value);
+    public void putFloat(String key, float value);
 
     public String getString(String key);
     public void   putString(String key, String value);

@@ -27,6 +27,7 @@ typedef struct J4AC_android_os_Bundle {
     jmethodID constructor_Bundle;
     jmethodID method_getInt;
     jmethodID method_putInt;
+    jmethodID method_putFloat;
     jmethodID method_getString;
     jmethodID method_putString;
     jmethodID method_putParcelableArrayList;
@@ -159,6 +160,45 @@ void J4AC_android_os_Bundle__putInt__withCString__catchAll(JNIEnv *env, jobject 
         goto fail;
 
     J4AC_android_os_Bundle__putInt__catchAll(env, thiz, key, value);
+
+fail:
+    J4A_DeleteLocalRef__p(env, &key);
+}
+
+void J4AC_android_os_Bundle__putFloat(JNIEnv *env, jobject thiz, jstring key, jfloat value)
+{
+    (*env)->CallVoidMethod(env, thiz, class_J4AC_android_os_Bundle.method_putFloat, key, value);
+}
+
+void J4AC_android_os_Bundle__putFloat__catchAll(JNIEnv *env, jobject thiz, jstring key, jfloat value)
+{
+    J4AC_android_os_Bundle__putFloat(env, thiz, key, value);
+    J4A_ExceptionCheck__catchAll(env);
+}
+
+void J4AC_android_os_Bundle__putFloat__withCString(JNIEnv *env, jobject thiz, const char *key_cstr__, jfloat value)
+{
+    jstring key = NULL;
+
+    key = (*env)->NewStringUTF(env, key_cstr__);
+    if (J4A_ExceptionCheck__throwAny(env) || !key)
+        goto fail;
+
+    J4AC_android_os_Bundle__putFloat(env, thiz, key, value);
+
+fail:
+    J4A_DeleteLocalRef__p(env, &key);
+}
+
+void J4AC_android_os_Bundle__putFloat__withCString__catchAll(JNIEnv *env, jobject thiz, const char *key_cstr__, jfloat value)
+{
+    jstring key = NULL;
+
+    key = (*env)->NewStringUTF(env, key_cstr__);
+    if (J4A_ExceptionCheck__catchAll(env) || !key)
+        goto fail;
+
+    J4AC_android_os_Bundle__putFloat__catchAll(env, thiz, key, value);
 
 fail:
     J4A_DeleteLocalRef__p(env, &key);
@@ -568,6 +608,13 @@ int J4A_loadClass__J4AC_android_os_Bundle(JNIEnv *env)
     sign     = "(Ljava/lang/String;I)V";
     class_J4AC_android_os_Bundle.method_putInt = J4A_GetMethodID__catchAll(env, class_id, name, sign);
     if (class_J4AC_android_os_Bundle.method_putInt == NULL)
+        goto fail;
+
+    class_id = class_J4AC_android_os_Bundle.id;
+    name     = "putFloat";
+    sign     = "(Ljava/lang/String;F)V";
+    class_J4AC_android_os_Bundle.method_putFloat = J4A_GetMethodID__catchAll(env, class_id, name, sign);
+    if (class_J4AC_android_os_Bundle.method_putFloat == NULL)
         goto fail;
 
     class_id = class_J4AC_android_os_Bundle.id;

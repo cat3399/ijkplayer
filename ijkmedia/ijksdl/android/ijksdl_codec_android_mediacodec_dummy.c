@@ -81,6 +81,11 @@ static sdl_amedia_status_t SDL_AMediaCodecDummy_flush(SDL_AMediaCodec* acodec)
     return SDL_AMEDIA_OK;
 }
 
+static sdl_amedia_status_t SDL_AMediaCodecDummy_setParameterFloat(SDL_AMediaCodec* acodec, const char *key, float value)
+{
+    return SDL_AMEDIA_OK;
+}
+
 static ssize_t SDL_AMediaCodecDummy_writeInputData(SDL_AMediaCodec* acodec, size_t idx, const uint8_t *data, size_t size)
 {
     return size;
@@ -134,6 +139,7 @@ SDL_AMediaCodec* SDL_AMediaCodecDummy_create()
     acodec->func_start                  = SDL_AMediaCodecDummy_start;
     acodec->func_stop                   = SDL_AMediaCodecDummy_stop;
     acodec->func_flush                  = SDL_AMediaCodecDummy_flush;
+    acodec->func_setParameterFloat      = SDL_AMediaCodecDummy_setParameterFloat;
 
     acodec->func_writeInputData         = SDL_AMediaCodecDummy_writeInputData;
 

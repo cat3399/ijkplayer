@@ -44,6 +44,7 @@ typedef struct SDL_AMediaFormat
 
     bool (*func_getInt32)(SDL_AMediaFormat* aformat, const char* name, int32_t *out);
     void (*func_setInt32)(SDL_AMediaFormat* aformat, const char* name, int32_t value);
+    void (*func_setFloat)(SDL_AMediaFormat* aformat, const char* name, float value);
 
     void (*func_setBuffer)(SDL_AMediaFormat* aformat, const char* name, void* data, size_t size);
 } SDL_AMediaFormat;
@@ -53,6 +54,7 @@ sdl_amedia_status_t SDL_AMediaFormat_deleteP(SDL_AMediaFormat** aformat);
 
 bool SDL_AMediaFormat_getInt32(SDL_AMediaFormat* aformat, const char* name, int32_t *out);
 void SDL_AMediaFormat_setInt32(SDL_AMediaFormat* aformat, const char* name, int32_t value);
+void SDL_AMediaFormat_setFloat(SDL_AMediaFormat* aformat, const char* name, float value);
 
 void SDL_AMediaFormat_setBuffer(SDL_AMediaFormat* aformat, const char* name, void* data, size_t size);
 

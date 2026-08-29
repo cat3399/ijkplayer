@@ -11,5 +11,6 @@ public class MediaFormat {
 
     public final int   getInteger(String name);
     public final void  setInteger(String name, int value);
+    public final void  setFloat(String name, float value);
     public final void  setByteBuffer(String name, ByteBuffer bytes);
 }
