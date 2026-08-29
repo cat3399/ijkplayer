@@ -640,6 +640,7 @@ typedef struct FFPlayer {
     SDL_Vout *vout;
     struct IJKFF_Pipeline *pipeline;
     struct IJKFF_Pipenode *node_vdec;
+    struct IJKFF_Pipenode *node_adec;
     int sar_num;
     int sar_den;
 
@@ -677,6 +678,7 @@ typedef struct FFPlayer {
     int mediacodec_avc;
     int mediacodec_hevc;
     int mediacodec_dolby_vision;
+    int mediacodec_dolby_audio;
     int mediacodec_mpeg2;
     int mediacodec_mpeg4;
     int mediacodec_handle_resolution_change;
@@ -688,6 +690,14 @@ typedef struct FFPlayer {
     int dolby_vision_bl_compatibility_id;
     int dolby_vision_bl_compatible;
     int dolby_vision_state;
+
+    int dolby_audio_state;
+    int dolby_audio_format;
+    int dolby_audio_profile;
+    int dolby_audio_source_channels;
+    int dolby_audio_output_channels;
+    int dolby_audio_sample_rate;
+    int dolby_audio_decoder;
 
     int opensles;
     int soundtouch_enable;
@@ -792,6 +802,7 @@ inline static void ffp_reset_internal(FFPlayer *ffp)
     ffp->vout                   = NULL; /* reset outside */
     ffp->pipeline               = NULL;
     ffp->node_vdec              = NULL;
+    ffp->node_adec              = NULL;
     ffp->sar_num                = 0;
     ffp->sar_den                = 0;
 
@@ -827,6 +838,7 @@ inline static void ffp_reset_internal(FFPlayer *ffp)
     ffp->mediacodec_avc                 = 0; // option
     ffp->mediacodec_hevc                = 0; // option
     ffp->mediacodec_dolby_vision        = 1; // option; requires HEVC MediaCodec
+    ffp->mediacodec_dolby_audio         = 1; // option; E-AC-3 JOC only
     ffp->mediacodec_mpeg2               = 0; // option
     ffp->mediacodec_handle_resolution_change = 0; // option
     ffp->mediacodec_auto_rotate         = 0; // option
@@ -837,6 +849,14 @@ inline static void ffp_reset_internal(FFPlayer *ffp)
     ffp->dolby_vision_bl_compatibility_id = 0;
     ffp->dolby_vision_bl_compatible     = 0;
     ffp->dolby_vision_state             = FFP_PROPV_DOLBY_VISION_NONE;
+
+    ffp->dolby_audio_state              = FFP_PROPV_DOLBY_AUDIO_NONE;
+    ffp->dolby_audio_format             = FFP_PROPV_DOLBY_AUDIO_FORMAT_NONE;
+    ffp->dolby_audio_profile            = 0;
+    ffp->dolby_audio_source_channels    = 0;
+    ffp->dolby_audio_output_channels    = 0;
+    ffp->dolby_audio_sample_rate        = 0;
+    ffp->dolby_audio_decoder            = FFP_PROPV_DOLBY_AUDIO_DECODER_NONE;
 
     ffp->opensles                       = 0; // option
     ffp->soundtouch_enable              = 0; // option

@@ -63,6 +63,8 @@ typedef enum sdl_amedia_status_t {
 #define SDL_AMIME_AUDIO_AMR_WB      "audio/amr-wb"          //- AMR wideband audio
 #define SDL_AMIME_AUDIO_MP3         "audio/mpeg"            //- MPEG1/2 audio layer III
 #define SDL_AMIME_AUDIO_RAW_AAC     "audio/mp4a-latm"       //- AAC audio (note, this is raw AAC packets, not packaged in LATM!)
+#define SDL_AMIME_AUDIO_EAC3        "audio/eac3"            //- Dolby Digital Plus
+#define SDL_AMIME_AUDIO_EAC3_JOC    "audio/eac3-joc"        //- Dolby Digital Plus with Joint Object Coding
 #define SDL_AMIME_AUDIO_VORBIS      "audio/vorbis"          //- vorbis audio
 #define SDL_AMIME_AUDIO_G711_ALAW   "audio/g711-alaw"       //- G.711 alaw audio
 #define SDL_AMIME_AUDIO_G711_MLAW   "audio/g711-mlaw"       //- G.711 ulaw audio
@@ -115,6 +117,7 @@ typedef enum sdl_amedia_format_key_t {
 #define AMEDIAFORMAT_KEY_MAX_INPUT_SIZE         "max-input-size"
 #define AMEDIAFORMAT_KEY_OPERATING_RATE          "operating-rate"
 #define AMEDIAFORMAT_KEY_PRIORITY                "priority"
+#define AMEDIAFORMAT_KEY_PCM_ENCODING            "pcm-encoding"
 //#define AMEDIAFORMAT_KEY_MAX_WIDTH
 #define AMEDIAFORMAT_KEY_MIME                   "mime"
 //#define AMEDIAFORMAT_KEY_PUSH_BLANK_BUFFERS_ON_STOP,

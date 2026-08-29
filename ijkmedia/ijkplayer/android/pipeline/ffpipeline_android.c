@@ -23,6 +23,7 @@
 
 #include "ffpipeline_android.h"
 #include <jni.h>
+#include "ffpipenode_android_mediacodec_adec.h"
 #include "ffpipenode_android_mediacodec_vdec.h"
 #include "../../pipeline/ffpipenode_ffplay_vdec.h"
 #include "../../ff_ffplay.h"
@@ -91,6 +92,15 @@ static IJKFF_Pipenode *func_open_video_decoder(IJKFF_Pipeline *pipeline, FFPlaye
     }
 
     return node;
+}
+
+static IJKFF_Pipenode *func_open_audio_decoder(IJKFF_Pipeline *pipeline, FFPlayer *ffp)
+{
+    if (!ffp->mediacodec_dolby_audio)
+        return NULL;
+
+    return ffpipenode_create_audio_decoder_from_android_mediacodec(
+        ffp, pipeline);
 }
 
 static SDL_Aout *func_open_audio_output(IJKFF_Pipeline *pipeline, FFPlayer *ffp)
@@ -165,6 +175,7 @@ IJKFF_Pipeline *ffpipeline_create_from_android(FFPlayer *ffp)
 
     pipeline->func_destroy              = func_destroy;
     pipeline->func_open_video_decoder   = func_open_video_decoder;
+    pipeline->func_open_audio_decoder   = func_open_audio_decoder;
     pipeline->func_open_audio_output    = func_open_audio_output;
     pipeline->func_init_video_decoder   = func_init_video_decoder;
     pipeline->func_config_video_decoder = func_config_video_decoder;

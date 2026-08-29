@@ -1061,6 +1061,7 @@ static void stream_component_close(FFPlayer *ffp, int stream_index)
         decoder_abort(&is->auddec, &is->sampq);
         SDL_AoutCloseAudio(ffp->aout);
 
+        ffpipenode_free_p(&ffp->node_adec);
         decoder_destroy(&is->auddec);
         swr_free(&is->swr_ctx);
         av_freep(&is->audio_buf1);
@@ -2083,9 +2084,155 @@ end:
 }
 #endif  /* CONFIG_AVFILTER */
 
-static int audio_thread(void *arg)
+int ffp_audio_accurate_seek_if_needed(FFPlayer *ffp, const AVFrame *frame)
 {
-    FFPlayer *ffp = arg;
+    VideoState *is;
+    int audio_accurate_seek_fail = 0;
+    int64_t audio_seek_pos;
+    double frame_pts;
+    double audio_clock = 0;
+    int64_t now = 0;
+    int64_t deviation;
+
+    if (!ffp || !ffp->is || !frame)
+        return 0;
+
+    is = ffp->is;
+    if (!ffp->enable_accurate_seek ||
+        !is->audio_accurate_seek_req ||
+        is->seek_req)
+        return 0;
+
+    frame_pts =
+        frame->pts == AV_NOPTS_VALUE || frame->sample_rate <= 0
+            ? NAN
+            : frame->pts * av_q2d((AVRational){1, frame->sample_rate});
+    now = av_gettime_relative() / 1000;
+    if (!isnan(frame_pts)) {
+        double samples_duration =
+            (double)frame->nb_samples / frame->sample_rate;
+        audio_clock = frame_pts + samples_duration;
+        is->accurate_seek_aframe_pts = audio_clock * 1000 * 1000;
+        audio_seek_pos = is->seek_pos;
+        deviation =
+            llabs((int64_t)(audio_clock * 1000 * 1000) - audio_seek_pos);
+        if ((audio_clock * 1000 * 1000 < audio_seek_pos) ||
+            deviation > MAX_DEVIATION) {
+            if (is->drop_aframe_count == 0) {
+                SDL_LockMutex(is->accurate_seek_mutex);
+                if (is->accurate_seek_start_time <= 0 &&
+                    (is->video_stream < 0 || is->video_accurate_seek_req)) {
+                    is->accurate_seek_start_time = now;
+                }
+                SDL_UnlockMutex(is->accurate_seek_mutex);
+                av_log(NULL, AV_LOG_INFO,
+                       "audio accurate_seek start, is->seek_pos=%"PRId64", "
+                       "audio_clock=%lf, "
+                       "is->accurate_seek_start_time = %"PRId64"\n",
+                       is->seek_pos,
+                       audio_clock,
+                       is->accurate_seek_start_time);
+            }
+            is->drop_aframe_count++;
+            while (is->video_accurate_seek_req && !is->abort_request) {
+                int64_t vpts = is->accurate_seek_vframe_pts;
+                int64_t deviation2 =
+                    vpts - audio_clock * 1000 * 1000;
+                int64_t deviation3 = vpts - is->seek_pos;
+                if (deviation2 > -100 * 1000 && deviation3 < 0)
+                    break;
+
+                av_usleep(20 * 1000);
+                now = av_gettime_relative() / 1000;
+                if ((now - is->accurate_seek_start_time) >
+                    ffp->accurate_seek_timeout) {
+                    break;
+                }
+            }
+
+            if (audio_seek_pos != is->seek_pos && !is->abort_request) {
+                is->drop_aframe_count = 0;
+                return 1;
+            }
+
+            if (!is->video_accurate_seek_req &&
+                is->video_stream >= 0 &&
+                audio_clock * 1000 * 1000 >
+                    is->accurate_seek_vframe_pts) {
+                audio_accurate_seek_fail = 1;
+            } else {
+                now = av_gettime_relative() / 1000;
+                if ((now - is->accurate_seek_start_time) <=
+                    ffp->accurate_seek_timeout) {
+                    return 1;
+                }
+                audio_accurate_seek_fail = 1;
+            }
+        } else if (audio_seek_pos == is->seek_pos) {
+            av_log(NULL, AV_LOG_INFO,
+                   "audio accurate_seek is ok, is->drop_aframe_count=%d, "
+                   "audio_clock = %lf\n",
+                   is->drop_aframe_count,
+                   audio_clock);
+            is->drop_aframe_count = 0;
+            SDL_LockMutex(is->accurate_seek_mutex);
+            is->audio_accurate_seek_req = 0;
+            SDL_CondSignal(is->video_accurate_seek_cond);
+            if (audio_seek_pos == is->seek_pos &&
+                is->video_accurate_seek_req &&
+                !is->abort_request) {
+                SDL_CondWaitTimeout(is->audio_accurate_seek_cond,
+                                    is->accurate_seek_mutex,
+                                    ffp->accurate_seek_timeout);
+            } else {
+                ffp_notify_msg2(ffp,
+                                FFP_MSG_ACCURATE_SEEK_COMPLETE,
+                                (int)(audio_clock * 1000));
+            }
+
+            if (audio_seek_pos != is->seek_pos && !is->abort_request) {
+                is->audio_accurate_seek_req = 1;
+                is->accurate_seek_start_time = 0;
+                SDL_UnlockMutex(is->accurate_seek_mutex);
+                return 1;
+            }
+            SDL_UnlockMutex(is->accurate_seek_mutex);
+        } else {
+            is->drop_aframe_count = 0;
+            return 1;
+        }
+    } else {
+        audio_accurate_seek_fail = 1;
+    }
+
+    if (audio_accurate_seek_fail) {
+        av_log(NULL, AV_LOG_INFO,
+               "audio accurate_seek is error, is->drop_aframe_count=%d, "
+               "now = %"PRId64", audio_clock = %lf\n",
+               is->drop_aframe_count,
+               now,
+               audio_clock);
+        is->drop_aframe_count = 0;
+        SDL_LockMutex(is->accurate_seek_mutex);
+        is->audio_accurate_seek_req = 0;
+        SDL_CondSignal(is->video_accurate_seek_cond);
+        if (is->video_accurate_seek_req && !is->abort_request) {
+            SDL_CondWaitTimeout(is->audio_accurate_seek_cond,
+                                is->accurate_seek_mutex,
+                                ffp->accurate_seek_timeout);
+        } else {
+            ffp_notify_msg2(ffp,
+                            FFP_MSG_ACCURATE_SEEK_COMPLETE,
+                            (int)(audio_clock * 1000));
+        }
+        SDL_UnlockMutex(is->accurate_seek_mutex);
+    }
+    is->accurate_seek_start_time = 0;
+    return 0;
+}
+
+int ffp_audio_thread(FFPlayer *ffp)
+{
     VideoState *is = ffp->is;
     AVFrame *frame = av_frame_alloc();
     Frame *af;
@@ -2097,15 +2244,6 @@ static int audio_thread(void *arg)
     int got_frame = 0;
     AVRational tb;
     int ret = 0;
-    int audio_accurate_seek_fail = 0;
-    int64_t audio_seek_pos = 0;
-    double frame_pts = 0;
-    double audio_clock = 0;
-    int64_t now = 0;
-    double samples_duration = 0;
-    int64_t deviation = 0;
-    int64_t deviation2 = 0;
-    int64_t deviation3 = 0;
 
     if (!frame)
         return AVERROR(ENOMEM);
@@ -2116,94 +2254,17 @@ static int audio_thread(void *arg)
             goto the_end;
 
         if (got_frame) {
+                ffp_update_dolby_audio_state(ffp,
+                                             is->auddec.avctx->codec_id,
+                                             is->auddec.avctx->profile,
+                                             frame->ch_layout.nb_channels,
+                                             is->audio_tgt.channels,
+                                             frame->sample_rate,
+                                             FFP_PROPV_DOLBY_AUDIO_DECODER_FFMPEG);
                 tb = (AVRational){1, frame->sample_rate};
-                if (ffp->enable_accurate_seek && is->audio_accurate_seek_req && !is->seek_req) {
-                    frame_pts = (frame->pts == AV_NOPTS_VALUE) ? NAN : frame->pts * av_q2d(tb);
-                    now = av_gettime_relative() / 1000;
-                    if (!isnan(frame_pts)) {
-                        samples_duration = (double) frame->nb_samples / frame->sample_rate;
-                        audio_clock = frame_pts + samples_duration;
-                        is->accurate_seek_aframe_pts = audio_clock * 1000 * 1000;
-                        audio_seek_pos = is->seek_pos;
-                        deviation = llabs((int64_t)(audio_clock * 1000 * 1000) - is->seek_pos);
-                        if ((audio_clock * 1000 * 1000 < is->seek_pos ) || deviation > MAX_DEVIATION) {
-                            if (is->drop_aframe_count == 0) {
-                                SDL_LockMutex(is->accurate_seek_mutex);
-                                if (is->accurate_seek_start_time <= 0 && (is->video_stream < 0 || is->video_accurate_seek_req)) {
-                                    is->accurate_seek_start_time = now;
-                                }
-                                SDL_UnlockMutex(is->accurate_seek_mutex);
-                                av_log(NULL, AV_LOG_INFO, "audio accurate_seek start, is->seek_pos=%lld, audio_clock=%lf, is->accurate_seek_start_time = %lld\n", is->seek_pos, audio_clock, is->accurate_seek_start_time);
-                            }
-                            is->drop_aframe_count++;
-                            while (is->video_accurate_seek_req && !is->abort_request) {
-                                int64_t vpts = is->accurate_seek_vframe_pts;
-                                deviation2 = vpts  - audio_clock * 1000 * 1000;
-                                deviation3 = vpts  - is->seek_pos;
-                                if (deviation2 > -100 * 1000 && deviation3 < 0) {
-
-                                    break;
-                                } else {
-                                    av_usleep(20 * 1000);
-                                }
-                                now = av_gettime_relative() / 1000;
-                                if ((now - is->accurate_seek_start_time) > ffp->accurate_seek_timeout) {
-                                    break;
-                                }
-                            }
-
-                            if(!is->video_accurate_seek_req && is->video_stream >= 0 && audio_clock * 1000 * 1000 > is->accurate_seek_vframe_pts) {
-                                audio_accurate_seek_fail = 1;
-                            } else {
-                                now = av_gettime_relative() / 1000;
-                                if ((now - is->accurate_seek_start_time) <= ffp->accurate_seek_timeout) {
-                                    av_frame_unref(frame);
-                                    continue;  // drop some old frame when do accurate seek
-                                } else {
-                                    audio_accurate_seek_fail = 1;
-                                }
-                            }
-                        } else {
-                            if (audio_seek_pos == is->seek_pos) {
-                                av_log(NULL, AV_LOG_INFO, "audio accurate_seek is ok, is->drop_aframe_count=%d, audio_clock = %lf\n", is->drop_aframe_count, audio_clock);
-                                is->drop_aframe_count       = 0;
-                                SDL_LockMutex(is->accurate_seek_mutex);
-                                is->audio_accurate_seek_req = 0;
-                                SDL_CondSignal(is->video_accurate_seek_cond);
-                                if (audio_seek_pos == is->seek_pos && is->video_accurate_seek_req && !is->abort_request) {
-                                    SDL_CondWaitTimeout(is->audio_accurate_seek_cond, is->accurate_seek_mutex, ffp->accurate_seek_timeout);
-                                } else {
-                                    ffp_notify_msg2(ffp, FFP_MSG_ACCURATE_SEEK_COMPLETE, (int)(audio_clock * 1000));
-                                }
-
-                                if (audio_seek_pos != is->seek_pos && !is->abort_request) {
-                                    is->audio_accurate_seek_req = 1;
-                                    SDL_UnlockMutex(is->accurate_seek_mutex);
-                                    av_frame_unref(frame);
-                                    continue;
-                                }
-
-                                SDL_UnlockMutex(is->accurate_seek_mutex);
-                            }
-                        }
-                    } else {
-                        audio_accurate_seek_fail = 1;
-                    }
-                    if (audio_accurate_seek_fail) {
-                        av_log(NULL, AV_LOG_INFO, "audio accurate_seek is error, is->drop_aframe_count=%d, now = %lld, audio_clock = %lf\n", is->drop_aframe_count, now, audio_clock);
-                        is->drop_aframe_count       = 0;
-                        SDL_LockMutex(is->accurate_seek_mutex);
-                        is->audio_accurate_seek_req = 0;
-                        SDL_CondSignal(is->video_accurate_seek_cond);
-                        if (is->video_accurate_seek_req && !is->abort_request) {
-                            SDL_CondWaitTimeout(is->audio_accurate_seek_cond, is->accurate_seek_mutex, ffp->accurate_seek_timeout);
-                        } else {
-                            ffp_notify_msg2(ffp, FFP_MSG_ACCURATE_SEEK_COMPLETE, (int)(audio_clock * 1000));
-                        }
-                        SDL_UnlockMutex(is->accurate_seek_mutex);
-                    }
-                    is->accurate_seek_start_time = 0;
-                    audio_accurate_seek_fail = 0;
+                if (ffp_audio_accurate_seek_if_needed(ffp, frame)) {
+                    av_frame_unref(frame);
+                    continue;
                 }
 
 #if CONFIG_AVFILTER
@@ -2273,6 +2334,16 @@ static int audio_thread(void *arg)
 #endif
     av_frame_free(&frame);
     return ret;
+}
+
+static int audio_thread(void *arg)
+{
+    FFPlayer *ffp = arg;
+
+    if (ffp->node_adec)
+        return ffpipenode_run_sync(ffp->node_adec);
+
+    return ffp_audio_thread(ffp);
 }
 
 static int decoder_start(Decoder *d, int (*fn)(void *), void *arg, const char *name)
@@ -2985,8 +3056,15 @@ static int stream_component_open(FFPlayer *ffp, int stream_index)
 #endif
 
     opts = filter_codec_opts(ffp->codec_opts, avctx->codec_id, ic, ic->streams[stream_index], codec);
-    if (!av_dict_get(opts, "threads", NULL, 0))
-        av_dict_set(&opts, "threads", "auto", 0);
+    if (!av_dict_get(opts, "threads", NULL, 0)) {
+        const char *thread_count =
+            ffp->mediacodec_dolby_audio &&
+            avctx->codec_id == AV_CODEC_ID_EAC3 &&
+            avctx->profile == FF_PROFILE_EAC3_DDP_ATMOS
+                ? "1"
+                : "auto";
+        av_dict_set(&opts, "threads", thread_count, 0);
+    }
     if (stream_lowres)
         av_dict_set_int(&opts, "lowres", stream_lowres, 0);
     if (avctx->codec_type == AVMEDIA_TYPE_VIDEO || avctx->codec_type == AVMEDIA_TYPE_AUDIO)
@@ -3035,7 +3113,6 @@ static int stream_component_open(FFPlayer *ffp, int stream_index)
         /* prepare audio output */
         if ((ret = audio_open(ffp, channel_layout, nb_channels, sample_rate, &is->audio_tgt)) < 0)
             goto fail;
-        ffp_set_audio_codec_info(ffp, AVCODEC_MODULE_NAME, avcodec_get_name(avctx->codec_id));
         is->audio_hw_buf_size = ret;
         is->audio_src = is->audio_tgt;
         is->audio_buf_size  = 0;
@@ -3052,6 +3129,19 @@ static int stream_component_open(FFPlayer *ffp, int stream_index)
         is->audio_st = ic->streams[stream_index];
 
         decoder_init(&is->auddec, avctx, &is->audioq, is->continue_read_thread);
+        ffp->node_adec = ffpipeline_open_audio_decoder(ffp->pipeline, ffp);
+        if (!ffp->node_adec) {
+            ffp_set_audio_codec_info(
+                ffp, AVCODEC_MODULE_NAME, avcodec_get_name(avctx->codec_id));
+            ffp_update_dolby_audio_state(
+                ffp,
+                avctx->codec_id,
+                avctx->profile,
+                avctx->ch_layout.nb_channels,
+                is->audio_tgt.channels,
+                is->audio_tgt.freq,
+                FFP_PROPV_DOLBY_AUDIO_DECODER_FFMPEG);
+        }
         if (is->ic->iformat->flags & (AVFMT_NOBINSEARCH | AVFMT_NOGENSEARCH | AVFMT_NO_BYTE_SEEK)) {
             is->auddec.start_pts = is->audio_st->start_time;
             is->auddec.start_pts_tb = is->audio_st->time_base;
@@ -3538,6 +3628,8 @@ static int read_thread(void *arg)
                                                   seek_target, 0, 1);
                 }
                 if (is->audio_stream >= 0 && !cache_seek) {
+                    if (ffp->node_adec)
+                        ffpipenode_flush(ffp->node_adec);
                     packet_queue_flush(&is->audioq);
                     packet_queue_put(&is->audioq, &flush_pkt);
                     // TODO: clear invaild audio data
@@ -3571,6 +3663,7 @@ static int read_thread(void *arg)
                 is->drop_aframe_count = 0;
                 is->drop_vframe_count = 0;
                 SDL_LockMutex(is->accurate_seek_mutex);
+                is->accurate_seek_start_time = 0;
                 is->video_accurate_seek_req = is->video_stream >= 0;
                 is->audio_accurate_seek_req = is->audio_stream >= 0;
                 SDL_CondSignal(is->audio_accurate_seek_cond);
@@ -4182,6 +4275,7 @@ void ffp_destroy(FFPlayer *ffp)
     SDL_VoutFreeP(&ffp->vout);
     SDL_AoutFreeP(&ffp->aout);
     ffpipenode_free_p(&ffp->node_vdec);
+    ffpipenode_free_p(&ffp->node_adec);
     ffpipeline_free_p(&ffp->pipeline);
     ijkmeta_destroy_p(&ffp->meta);
     ffp_reset_internal(ffp);
@@ -4974,6 +5068,87 @@ void ffp_set_dolby_vision_state(FFPlayer *ffp, int state)
     ffp_notify_msg2(ffp, FFP_MSG_DOLBY_VISION_STATE_CHANGED, state);
 }
 
+void ffp_update_dolby_audio_state(FFPlayer *ffp,
+                                  int codec_id,
+                                  int codec_profile,
+                                  int source_channels,
+                                  int output_channels,
+                                  int sample_rate,
+                                  int decoder)
+{
+    int format;
+    int state;
+    int profile;
+
+    if (!ffp)
+        return;
+
+    switch (codec_id) {
+        case AV_CODEC_ID_AC3:
+            format = FFP_PROPV_DOLBY_AUDIO_FORMAT_AC3;
+            state = FFP_PROPV_DOLBY_AUDIO_AC3_PCM;
+            break;
+        case AV_CODEC_ID_EAC3:
+            format = FFP_PROPV_DOLBY_AUDIO_FORMAT_EAC3;
+            if (codec_profile == FF_PROFILE_EAC3_DDP_ATMOS) {
+                state = decoder == FFP_PROPV_DOLBY_AUDIO_DECODER_MEDIACODEC
+                        ? FFP_PROPV_DOLBY_AUDIO_EAC3_JOC_MEDIACODEC
+                        : FFP_PROPV_DOLBY_AUDIO_EAC3_JOC_PCM;
+            } else {
+                state = FFP_PROPV_DOLBY_AUDIO_EAC3_PCM;
+            }
+            break;
+        default:
+            format = FFP_PROPV_DOLBY_AUDIO_FORMAT_NONE;
+            state = FFP_PROPV_DOLBY_AUDIO_NONE;
+            break;
+    }
+
+    if (format == FFP_PROPV_DOLBY_AUDIO_FORMAT_NONE) {
+        profile = 0;
+        source_channels = 0;
+        output_channels = 0;
+        sample_rate = 0;
+        decoder = FFP_PROPV_DOLBY_AUDIO_DECODER_NONE;
+    } else {
+        profile = codec_profile == FF_PROFILE_UNKNOWN ? 0 : codec_profile;
+        source_channels = FFMAX(source_channels, 0);
+        output_channels = FFMAX(output_channels, 0);
+        sample_rate = FFMAX(sample_rate, 0);
+        if (decoder != FFP_PROPV_DOLBY_AUDIO_DECODER_MEDIACODEC)
+            decoder = FFP_PROPV_DOLBY_AUDIO_DECODER_FFMPEG;
+    }
+
+    if (ffp->dolby_audio_state == state &&
+        ffp->dolby_audio_format == format &&
+        ffp->dolby_audio_profile == profile &&
+        ffp->dolby_audio_source_channels == source_channels &&
+        ffp->dolby_audio_output_channels == output_channels &&
+        ffp->dolby_audio_sample_rate == sample_rate &&
+        ffp->dolby_audio_decoder == decoder)
+        return;
+
+    ffp->dolby_audio_state = state;
+    ffp->dolby_audio_format = format;
+    ffp->dolby_audio_profile = profile;
+    ffp->dolby_audio_source_channels = source_channels;
+    ffp->dolby_audio_output_channels = output_channels;
+    ffp->dolby_audio_sample_rate = sample_rate;
+    ffp->dolby_audio_decoder = decoder;
+
+    av_log(ffp, AV_LOG_INFO,
+           "DolbyAudio: state=%d format=%d profile=%d source_channels=%d "
+           "output_channels=%d sample_rate=%d decoder=%d output=pcm\n",
+           state,
+           format,
+           profile,
+           source_channels,
+           output_channels,
+           sample_rate,
+           decoder);
+    ffp_notify_msg2(ffp, FFP_MSG_DOLBY_AUDIO_STATE_CHANGED, state);
+}
+
 void ffp_set_playback_rate(FFPlayer *ffp, float rate)
 {
     if (!ffp)
@@ -5144,6 +5319,20 @@ int64_t ffp_get_property_int64(FFPlayer *ffp, int id, int64_t default_value)
             return ffp ? ffp->dolby_vision_state : default_value;
         case FFP_PROP_INT64_DOLBY_VISION_BL_COMPATIBILITY_ID:
             return ffp ? ffp->dolby_vision_bl_compatibility_id : default_value;
+        case FFP_PROP_INT64_DOLBY_AUDIO_STATE:
+            return ffp ? ffp->dolby_audio_state : default_value;
+        case FFP_PROP_INT64_DOLBY_AUDIO_FORMAT:
+            return ffp ? ffp->dolby_audio_format : default_value;
+        case FFP_PROP_INT64_DOLBY_AUDIO_PROFILE:
+            return ffp ? ffp->dolby_audio_profile : default_value;
+        case FFP_PROP_INT64_DOLBY_AUDIO_SOURCE_CHANNELS:
+            return ffp ? ffp->dolby_audio_source_channels : default_value;
+        case FFP_PROP_INT64_DOLBY_AUDIO_OUTPUT_CHANNELS:
+            return ffp ? ffp->dolby_audio_output_channels : default_value;
+        case FFP_PROP_INT64_DOLBY_AUDIO_SAMPLE_RATE:
+            return ffp ? ffp->dolby_audio_sample_rate : default_value;
+        case FFP_PROP_INT64_DOLBY_AUDIO_DECODER:
+            return ffp ? ffp->dolby_audio_decoder : default_value;
 
         case FFP_PROP_INT64_VIDEO_CACHED_DURATION:
             if (!ffp)

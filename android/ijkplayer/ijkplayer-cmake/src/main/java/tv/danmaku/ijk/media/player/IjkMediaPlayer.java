@@ -145,6 +145,13 @@ public final class IjkMediaPlayer extends AbstractMediaPlayer {
     public static final int FFP_PROP_INT64_DOLBY_VISION_FLAGS               = 20402;
     public static final int FFP_PROP_INT64_DOLBY_VISION_STATE               = 20403;
     public static final int FFP_PROP_INT64_DOLBY_VISION_BL_COMPATIBILITY_ID = 20404;
+    public static final int FFP_PROP_INT64_DOLBY_AUDIO_STATE                 = 20410;
+    public static final int FFP_PROP_INT64_DOLBY_AUDIO_FORMAT                = 20411;
+    public static final int FFP_PROP_INT64_DOLBY_AUDIO_PROFILE               = 20412;
+    public static final int FFP_PROP_INT64_DOLBY_AUDIO_SOURCE_CHANNELS       = 20413;
+    public static final int FFP_PROP_INT64_DOLBY_AUDIO_OUTPUT_CHANNELS       = 20414;
+    public static final int FFP_PROP_INT64_DOLBY_AUDIO_SAMPLE_RATE           = 20415;
+    public static final int FFP_PROP_INT64_DOLBY_AUDIO_DECODER               = 20416;
     //----------------------------------------
 
     @AccessedByNative
@@ -795,6 +802,48 @@ public final class IjkMediaPlayer extends AbstractMediaPlayer {
                 FFP_PROP_INT64_DOLBY_VISION_STATE, IjkDolbyVision.STATE_NONE);
     }
 
+    /**
+     * Returns one of the {@code IjkDolbyAudio.STATE_*} values.
+     *
+     * <p>The Android output path remains PCM. A MediaCodec state confirms that
+     * the vendor JOC decoder is active, not encoded Atmos passthrough.</p>
+     */
+    public int getDolbyAudioState() {
+        return (int) _getPropertyLong(
+                FFP_PROP_INT64_DOLBY_AUDIO_STATE, IjkDolbyAudio.STATE_NONE);
+    }
+
+    public int getDolbyAudioFormat() {
+        return (int) _getPropertyLong(
+                FFP_PROP_INT64_DOLBY_AUDIO_FORMAT, IjkDolbyAudio.FORMAT_NONE);
+    }
+
+    /** Returns the FFmpeg audio profile id; Atmos/JOC is profile 30. */
+    public int getDolbyAudioProfile() {
+        return (int) _getPropertyLong(FFP_PROP_INT64_DOLBY_AUDIO_PROFILE, 0);
+    }
+
+    public int getDolbyAudioSourceChannels() {
+        return (int) _getPropertyLong(
+                FFP_PROP_INT64_DOLBY_AUDIO_SOURCE_CHANNELS, 0);
+    }
+
+    public int getDolbyAudioOutputChannels() {
+        return (int) _getPropertyLong(
+                FFP_PROP_INT64_DOLBY_AUDIO_OUTPUT_CHANNELS, 0);
+    }
+
+    public int getDolbyAudioSampleRate() {
+        return (int) _getPropertyLong(
+                FFP_PROP_INT64_DOLBY_AUDIO_SAMPLE_RATE, 0);
+    }
+
+    public int getDolbyAudioDecoder() {
+        return (int) _getPropertyLong(
+                FFP_PROP_INT64_DOLBY_AUDIO_DECODER,
+                IjkDolbyAudio.DECODER_NONE);
+    }
+
     public float getVideoOutputFramesPerSecond() {
         return _getPropertyFloat(PROP_FLOAT_VIDEO_OUTPUT_FRAMES_PER_SECOND, 0.0f);
     }
@@ -1269,6 +1318,8 @@ public final class IjkMediaPlayer extends AbstractMediaPlayer {
             ArrayList<IjkMediaCodecInfo> candidateCodecList = new ArrayList<IjkMediaCodecInfo>();
             boolean isDolbyVision =
                     IjkDolbyVision.MIME_TYPE.equalsIgnoreCase(mimeType);
+            boolean isDolbyAudio =
+                    IjkDolbyAudio.MIME_TYPE_EAC3_JOC.equalsIgnoreCase(mimeType);
             int numCodecs = MediaCodecList.getCodecCount();
             for (int i = 0; i < numCodecs; i++) {
                 MediaCodecInfo codecInfo = MediaCodecList.getCodecInfoAt(i);
@@ -1288,11 +1339,17 @@ public final class IjkMediaPlayer extends AbstractMediaPlayer {
                 if (codecMimeType == null)
                     continue;
 
-                IjkMediaCodecInfo candidate = isDolbyVision
-                        ? IjkMediaCodecInfo.setupDolbyVisionCandidate(
-                                codecInfo, codecMimeType)
-                        : IjkMediaCodecInfo.setupCandidate(
-                                codecInfo, codecMimeType);
+                IjkMediaCodecInfo candidate;
+                if (isDolbyVision) {
+                    candidate = IjkMediaCodecInfo.setupDolbyVisionCandidate(
+                            codecInfo, codecMimeType);
+                } else if (isDolbyAudio) {
+                    candidate = IjkMediaCodecInfo.setupDolbyAudioCandidate(
+                            codecInfo, codecMimeType);
+                } else {
+                    candidate = IjkMediaCodecInfo.setupCandidate(
+                            codecInfo, codecMimeType);
+                }
                 if (candidate == null)
                     continue;
 

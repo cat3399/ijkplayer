@@ -68,6 +68,14 @@ IJKFF_Pipenode* ffpipeline_open_video_decoder(IJKFF_Pipeline *pipeline, FFPlayer
     return pipeline->func_open_video_decoder(pipeline, ffp);
 }
 
+IJKFF_Pipenode* ffpipeline_open_audio_decoder(IJKFF_Pipeline *pipeline, FFPlayer *ffp)
+{
+    if (!pipeline || !pipeline->func_open_audio_decoder)
+        return NULL;
+
+    return pipeline->func_open_audio_decoder(pipeline, ffp);
+}
+
 IJKFF_Pipenode* ffpipeline_init_video_decoder(IJKFF_Pipeline *pipeline, FFPlayer *ffp)
 {
     return pipeline->func_init_video_decoder(pipeline, ffp);

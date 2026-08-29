@@ -101,11 +101,20 @@ void      ffp_video_statistic_l(FFPlayer *ffp);
 void      ffp_statistic_l(FFPlayer *ffp);
 
 int       ffp_video_thread(FFPlayer *ffp);
+int       ffp_audio_thread(FFPlayer *ffp);
+int       ffp_audio_accurate_seek_if_needed(FFPlayer *ffp, const AVFrame *frame);
 
 void      ffp_set_video_codec_info(FFPlayer *ffp, const char *module, const char *codec);
 void      ffp_set_audio_codec_info(FFPlayer *ffp, const char *module, const char *codec);
 void      ffp_set_subtitle_codec_info(FFPlayer *ffp, const char *module, const char *codec);
 void      ffp_set_dolby_vision_state(FFPlayer *ffp, int state);
+void      ffp_update_dolby_audio_state(FFPlayer *ffp,
+                                       int codec_id,
+                                       int codec_profile,
+                                       int source_channels,
+                                       int output_channels,
+                                       int sample_rate,
+                                       int decoder);
 
 void      ffp_set_playback_rate(FFPlayer *ffp, float rate);
 void      ffp_set_playback_volume(FFPlayer *ffp, float volume);

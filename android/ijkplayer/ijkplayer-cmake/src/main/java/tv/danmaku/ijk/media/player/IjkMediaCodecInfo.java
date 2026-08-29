@@ -194,6 +194,31 @@ public class IjkMediaCodecInfo {
         return candidate;
     }
 
+    public static IjkMediaCodecInfo setupDolbyAudioCandidate(
+            MediaCodecInfo codecInfo,
+            String mimeType) {
+        IjkMediaCodecInfo candidate = setupCandidate(codecInfo, mimeType);
+        if (candidate == null)
+            return null;
+
+        String name = codecInfo.getName().toLowerCase(Locale.US);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                && codecInfo.isSoftwareOnly()) {
+            return null;
+        }
+        if (name.startsWith("omx.google.")
+                || name.startsWith("c2.android.")
+                || name.contains("ffmpeg")
+                || name.contains("avcodec")) {
+            return null;
+        }
+
+        candidate.mRank = name.contains("dolby")
+                ? RANK_TESTED
+                : Math.max(candidate.mRank, RANK_ACCEPTABLE);
+        return candidate;
+    }
+
     public static IjkMediaCodecInfo setupDolbyVisionCandidate(
             MediaCodecInfo codecInfo, String codecMimeType) {
         if (codecInfo == null

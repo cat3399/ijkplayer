@@ -190,6 +190,8 @@ static const AVOption ffp_context_options[] = {
         OPTION_OFFSET(mediacodec_hevc),         OPTION_INT(0, 0, 1) },
     { "mediacodec-dolby-vision",                "MediaCodec: use Dolby Vision decoder for signalled HEVC streams",
         OPTION_OFFSET(mediacodec_dolby_vision), OPTION_INT(1, 0, 1) },
+    { "mediacodec-dolby-audio",                 "MediaCodec: use a vendor E-AC-3 JOC decoder when available",
+        OPTION_OFFSET(mediacodec_dolby_audio),  OPTION_INT(1, 0, 1) },
     { "mediacodec-mpeg2",                       "MediaCodec: enable MPEG2VIDEO",
         OPTION_OFFSET(mediacodec_mpeg2),        OPTION_INT(0, 0, 1) },
     { "mediacodec-mpeg4",                       "MediaCodec: enable MPEG4",
