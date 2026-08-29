@@ -123,7 +123,8 @@ typedef struct IJKFF_Pipenode_Opaque {
     int                       packet_retry_count;
     int                       max_input_size;
     float                     requested_playback_rate;
-    bool                      playback_rate_pending;
+    float                     input_format_operating_rate;
+    float                     codec_operating_rate;
     volatile int              fatal_error;
     volatile bool             abort;
 } IJKFF_Pipenode_Opaque;
@@ -150,6 +151,25 @@ static AMCRecoveryAction take_recovery_request(IJKFF_Pipenode *node)
     return action;
 }
 
+static float get_source_frame_rate(IJKFF_Pipenode_Opaque *opaque);
+
+static float calculate_operating_rate(
+    IJKFF_Pipenode_Opaque *opaque, float playback_rate)
+{
+    float frame_rate = get_source_frame_rate(opaque);
+
+    if (!(frame_rate > 0.0f) ||
+        !(playback_rate > 0.0f) ||
+        playback_rate > FLT_MAX / frame_rate)
+        return 0.0f;
+    return frame_rate * playback_rate;
+}
+
+static bool operating_rates_equal(float first, float second)
+{
+    return fabsf(first - second) <= 0.0001f;
+}
+
 static int func_set_playback_rate(IJKFF_Pipenode *node, float rate)
 {
     IJKFF_Pipenode_Opaque *opaque = node->opaque;
@@ -157,12 +177,8 @@ static int func_set_playback_rate(IJKFF_Pipenode *node, float rate)
     if (!(rate > 0.0f))
         return AVERROR(EINVAL);
 
-    SDL_LockMutex(node->mutex);
-    if (fabsf(opaque->requested_playback_rate - rate) > 0.0001f) {
-        opaque->requested_playback_rate = rate;
-        opaque->playback_rate_pending = true;
-    }
-    SDL_UnlockMutex(node->mutex);
+    /* ffpipenode_set_playback_rate() already holds node->mutex. */
+    opaque->requested_playback_rate = rate;
     return 0;
 }
 
@@ -183,7 +199,6 @@ static float get_source_frame_rate(IJKFF_Pipenode_Opaque *opaque)
 static float get_operating_rate(IJKFF_Pipenode *node)
 {
     IJKFF_Pipenode_Opaque *opaque = node->opaque;
-    float frame_rate = get_source_frame_rate(opaque);
     float playback_rate;
 
     SDL_LockMutex(node->mutex);
@@ -191,9 +206,17 @@ static float get_operating_rate(IJKFF_Pipenode *node)
                       ? opaque->requested_playback_rate : 1.0f;
     SDL_UnlockMutex(node->mutex);
 
-    if (!(frame_rate > 0.0f) || playback_rate > FLT_MAX / frame_rate)
-        return 0.0f;
-    return frame_rate * playback_rate;
+    return calculate_operating_rate(opaque, playback_rate);
+}
+
+static void mark_codec_started(IJKFF_Pipenode *node)
+{
+    IJKFF_Pipenode_Opaque *opaque = node->opaque;
+
+    SDL_LockMutex(node->mutex);
+    opaque->codec_operating_rate =
+        opaque->input_format_operating_rate;
+    SDL_UnlockMutex(node->mutex);
 }
 
 static int get_codec_max_input_size(enum AVCodecID codec_id, int width, int height)
@@ -658,7 +681,7 @@ static int recreate_format_l(JNIEnv *env, IJKFF_Pipenode *node)
                                     ? opaque->mcc.codec_mime_type
                                     : opaque->mcc.mime_type;
     float frame_rate;
-    float operating_rate;
+    float operating_rate = 0.0f;
     int rotate_degrees;
     int recommended_input_size;
     int ret;
@@ -710,6 +733,9 @@ static int recreate_format_l(JNIEnv *env, IJKFF_Pipenode *node)
                 operating_rate);
         }
     }
+    SDL_LockMutex(node->mutex);
+    opaque->input_format_operating_rate = operating_rate;
+    SDL_UnlockMutex(node->mutex);
 
     if (opaque->using_dolby_vision_codec) {
         SDL_AMediaFormat_setInt32(
@@ -807,6 +833,7 @@ static int reconfigure_codec_l(JNIEnv *env, IJKFF_Pipenode *node, jobject new_su
         ret = -1;
         goto fail;
     }
+    mark_codec_started(node);
 
     opaque->acodec_first_dequeue_output_request = true;
     ALOGI("%s:new acodec: %p\n", __func__, opaque->acodec);
@@ -872,6 +899,7 @@ static int configure_codec_l(JNIEnv *env, IJKFF_Pipenode *node, jobject new_surf
         ret = -1;
         goto fail;
     }
+    mark_codec_started(node);
 
     opaque->acodec_first_dequeue_output_request = true;
     ALOGI("%s:new acodec: %p\n", __func__, opaque->acodec);
@@ -893,18 +921,34 @@ static int reconfigure_codec(JNIEnv *env, IJKFF_Pipenode *node)
 }
 #endif
 
+static void report_output_eos(
+    IJKFF_Pipenode *node,
+    const SDL_AMediaCodecBufferInfo *buffer_info,
+    int *output_eos_serial)
+{
+    IJKFF_Pipenode_Opaque *opaque = node->opaque;
+
+    if (output_eos_serial &&
+        (buffer_info->flags &
+         AMEDIACODEC__BUFFER_FLAG_END_OF_STREAM)) {
+        *output_eos_serial = opaque->decoder->pkt_serial;
+    }
+}
+
 static int amc_fill_frame(
     IJKFF_Pipenode            *node,
     AVFrame                   *frame,
     int                       *got_frame,
     int                        output_buffer_index,
     int                        acodec_serial,
-    SDL_AMediaCodecBufferInfo *buffer_info)
+    SDL_AMediaCodecBufferInfo *buffer_info,
+    int                       *output_eos_serial)
 {
     IJKFF_Pipenode_Opaque *opaque     = node->opaque;
     FFPlayer              *ffp        = opaque->ffp;
     VideoState            *is         = ffp->is;
 
+    report_output_eos(node, buffer_info, output_eos_serial);
     frame->opaque = SDL_VoutAndroid_obtainBufferProxy(opaque->weak_vout, acodec_serial, output_buffer_index, buffer_info);
     if (!frame->opaque)
         goto fail;
@@ -1045,31 +1089,26 @@ fail:
     return ret;
 }
 
-static void apply_pending_playback_rate(
+static void maybe_update_codec_operating_rate(
     IJKFF_Pipenode *node)
 {
     IJKFF_Pipenode_Opaque *opaque = node->opaque;
-    float playback_rate;
-    float frame_rate;
     float operating_rate;
-    bool pending;
     sdl_amedia_status_t status;
 
+    if (SDL_Android_GetApiLevel() < IJK_API_23_M)
+        return;
+
     SDL_LockMutex(node->mutex);
-    pending = opaque->playback_rate_pending;
-    playback_rate = opaque->requested_playback_rate;
-    opaque->playback_rate_pending = false;
+    operating_rate = calculate_operating_rate(
+        opaque, opaque->requested_playback_rate);
+    if (!(operating_rate > 0.0f) ||
+        operating_rates_equal(
+            operating_rate, opaque->codec_operating_rate)) {
+        SDL_UnlockMutex(node->mutex);
+        return;
+    }
     SDL_UnlockMutex(node->mutex);
-
-    if (!pending || SDL_Android_GetApiLevel() < IJK_API_23_M)
-        return;
-
-    frame_rate = get_source_frame_rate(opaque);
-    if (!(frame_rate > 0.0f) ||
-        !(playback_rate > 0.0f) ||
-        playback_rate > FLT_MAX / frame_rate)
-        return;
-    operating_rate = frame_rate * playback_rate;
 
     SDL_LockMutex(opaque->acodec_mutex);
     status = opaque->acodec && SDL_AMediaCodec_isStarted(opaque->acodec)
@@ -1078,9 +1117,22 @@ static void apply_pending_playback_rate(
                      AMEDIAFORMAT_KEY_OPERATING_RATE,
                      operating_rate)
                : SDL_AMEDIA_ERROR_INVALID_OBJECT;
+    if (status == SDL_AMEDIA_OK && opaque->input_aformat) {
+        SDL_AMediaFormat_setFloat(
+            opaque->input_aformat,
+            AMEDIAFORMAT_KEY_OPERATING_RATE,
+            operating_rate);
+    }
     SDL_UnlockMutex(opaque->acodec_mutex);
 
-    if (status != SDL_AMEDIA_OK) {
+    if (status == SDL_AMEDIA_OK) {
+        SDL_LockMutex(node->mutex);
+        opaque->codec_operating_rate = operating_rate;
+        opaque->input_format_operating_rate = operating_rate;
+        SDL_UnlockMutex(node->mutex);
+        ALOGI("MediaCodec operating-rate updated to %.3f\n",
+              operating_rate);
+    } else {
         ALOGW("MediaCodec operating-rate update failed (%d); "
               "recreating codec with rate %.3f\n",
               status, operating_rate);
@@ -1089,13 +1141,35 @@ static void apply_pending_playback_rate(
     }
 }
 
-static bool consume_empty_output_eos(
-    IJKFF_Pipenode *node,
-    ssize_t output_buffer_index,
-    const SDL_AMediaCodecBufferInfo *buffer_info)
+static void finish_decoder_on_eos(
+    IJKFF_Pipenode *node, int serial)
 {
     IJKFF_Pipenode_Opaque *opaque = node->opaque;
     Decoder *decoder = opaque->decoder;
+    bool finished = false;
+
+    if (serial < 0)
+        return;
+
+    SDL_LockMutex(node->mutex);
+    if (decoder->pkt_serial == serial &&
+        decoder->queue->serial == serial) {
+        decoder->finished = serial;
+        finished = true;
+    }
+    SDL_UnlockMutex(node->mutex);
+
+    if (finished)
+        ALOGI("MediaCodec: output EOS, serial=%d\n", serial);
+}
+
+static bool consume_empty_output_eos(
+    IJKFF_Pipenode *node,
+    ssize_t output_buffer_index,
+    const SDL_AMediaCodecBufferInfo *buffer_info,
+    int *output_eos_serial)
+{
+    IJKFF_Pipenode_Opaque *opaque = node->opaque;
 
     if (!(buffer_info->flags & AMEDIACODEC__BUFFER_FLAG_END_OF_STREAM) ||
         buffer_info->size > 0)
@@ -1105,27 +1179,8 @@ static bool consume_empty_output_eos(
         SDL_AMediaCodec_releaseOutputBuffer(
             opaque->acodec, output_buffer_index, false);
     }
-    if (decoder->pkt_serial == decoder->queue->serial) {
-        decoder->finished = decoder->pkt_serial;
-        ALOGI("MediaCodec: output EOS, serial=%d\n", decoder->pkt_serial);
-    }
+    report_output_eos(node, buffer_info, output_eos_serial);
     return true;
-}
-
-static void finish_decoder_on_output_eos(
-    IJKFF_Pipenode *node,
-    const SDL_AMediaCodecBufferInfo *buffer_info)
-{
-    IJKFF_Pipenode_Opaque *opaque = node->opaque;
-    Decoder *decoder = opaque->decoder;
-
-    if (!(buffer_info->flags & AMEDIACODEC__BUFFER_FLAG_END_OF_STREAM))
-        return;
-    if (decoder->pkt_serial != decoder->queue->serial)
-        return;
-
-    decoder->finished = decoder->pkt_serial;
-    ALOGI("MediaCodec: output EOS, serial=%d\n", decoder->pkt_serial);
 }
 
 static int process_codec_control(
@@ -1461,7 +1516,7 @@ static int feed_input_buffer_common(
          * in setParameters().  Submit the first access unit before applying
          * a runtime operating-rate change so that input can make progress.
          */
-        apply_pending_playback_rate(node);
+        maybe_update_codec_operating_rate(node);
     }
     return 0;
 }
@@ -1552,7 +1607,7 @@ static void sort_amc_buf_out(AMC_Buf_Out *buf_out, int size) {
     }
 }
 
-static int drain_output_buffer_l(JNIEnv *env, IJKFF_Pipenode *node, int64_t timeUs, int *dequeue_count, AVFrame *frame, int *got_frame)
+static int drain_output_buffer_l(JNIEnv *env, IJKFF_Pipenode *node, int64_t timeUs, int *dequeue_count, AVFrame *frame, int *got_frame, int *output_eos_serial)
 {
     IJKFF_Pipenode_Opaque *opaque   = node->opaque;
     FFPlayer              *ffp      = opaque->ffp;
@@ -1562,6 +1617,8 @@ static int drain_output_buffer_l(JNIEnv *env, IJKFF_Pipenode *node, int64_t time
 
     if (dequeue_count)
         *dequeue_count = 0;
+    if (output_eos_serial)
+        *output_eos_serial = -1;
 
     if (JNI_OK != SDL_JNI_SetupThreadEnv(&env)) {
         ALOGE("%s:create: SetupThreadEnv failed\n", __func__);
@@ -1633,7 +1690,8 @@ static int drain_output_buffer_l(JNIEnv *env, IJKFF_Pipenode *node, int64_t time
             ++*dequeue_count;
 
         if (consume_empty_output_eos(
-                node, output_buffer_index, &bufferInfo))
+                node, output_buffer_index, &bufferInfo,
+                output_eos_serial))
             goto done;
 
 #ifdef FFP_SHOW_AMC_VDPS
@@ -1655,7 +1713,7 @@ static int drain_output_buffer_l(JNIEnv *env, IJKFF_Pipenode *node, int64_t time
         if (!(bufferInfo.flags & AMEDIACODEC__BUFFER_FLAG_FAKE_FRAME)) {
             SDL_AMediaCodec_releaseOutputBuffer(opaque->acodec, output_buffer_index, false);
         }
-        finish_decoder_on_output_eos(node, &bufferInfo);
+        report_output_eos(node, &bufferInfo, output_eos_serial);
         goto done;
 #endif
 
@@ -1685,7 +1743,7 @@ static int drain_output_buffer_l(JNIEnv *env, IJKFF_Pipenode *node, int64_t time
                 buf_out = &opaque->amc_buf_out[opaque->off_buf_out - 1];
                 /* new picture is the most aged, send now */
                 if (pts < buf_out->pts) {
-                    ret = amc_fill_frame(node, frame, got_frame, output_buffer_index, SDL_AMediaCodec_getSerial(opaque->acodec), &bufferInfo);
+                    ret = amc_fill_frame(node, frame, got_frame, output_buffer_index, SDL_AMediaCodec_getSerial(opaque->acodec), &bufferInfo, output_eos_serial);
                     opaque->last_queued_pts = pts;
                     // ALOGD("pts = %f", pts);
                 } else {
@@ -1695,7 +1753,7 @@ static int drain_output_buffer_l(JNIEnv *env, IJKFF_Pipenode *node, int64_t time
                     for (i = opaque->off_buf_out - 1; i >= 0; i--) {
                         buf_out = &opaque->amc_buf_out[i];
                         if (pts > buf_out->pts) {
-                            ret = amc_fill_frame(node, frame, got_frame, buf_out->port, buf_out->acodec_serial, &buf_out->info);
+                            ret = amc_fill_frame(node, frame, got_frame, buf_out->port, buf_out->acodec_serial, &buf_out->info, output_eos_serial);
                             opaque->last_queued_pts = buf_out->pts;
                             // ALOGD("pts = %f", buf_out->pts);
                             /* replace for sort later */
@@ -1712,15 +1770,16 @@ static int drain_output_buffer_l(JNIEnv *env, IJKFF_Pipenode *node, int64_t time
                         // ALOGE("buffer too small, drop picture!");
                         if (!(bufferInfo.flags & AMEDIACODEC__BUFFER_FLAG_FAKE_FRAME)) {
                             SDL_AMediaCodec_releaseOutputBuffer(opaque->acodec, output_buffer_index, false);
-                            goto done;
                         }
+                        report_output_eos(
+                            node, &bufferInfo, output_eos_serial);
+                        goto done;
                     }
                 }
             }
         } else {
-            ret = amc_fill_frame(node, frame, got_frame, output_buffer_index, SDL_AMediaCodec_getSerial(opaque->acodec), &bufferInfo);
+            ret = amc_fill_frame(node, frame, got_frame, output_buffer_index, SDL_AMediaCodec_getSerial(opaque->acodec), &bufferInfo, output_eos_serial);
         }
-        finish_decoder_on_output_eos(node, &bufferInfo);
     }
 
 done:
@@ -1732,7 +1791,7 @@ fail:
     return ret;
 }
 
-static int drain_output_buffer2_l(JNIEnv *env, IJKFF_Pipenode *node, int64_t timeUs, int *dequeue_count, AVFrame *frame, int *got_frame)
+static int drain_output_buffer2_l(JNIEnv *env, IJKFF_Pipenode *node, int64_t timeUs, int *dequeue_count, AVFrame *frame, int *got_frame, int *output_eos_serial)
 {
     IJKFF_Pipenode_Opaque *opaque         = node->opaque;
     FFPlayer              *ffp            = opaque->ffp;
@@ -1741,6 +1800,8 @@ static int drain_output_buffer2_l(JNIEnv *env, IJKFF_Pipenode *node, int64_t tim
 
     if (dequeue_count)
         *dequeue_count = 0;
+    if (output_eos_serial)
+        *output_eos_serial = -1;
 
     if (JNI_OK != SDL_JNI_SetupThreadEnv(&env)) {
         ALOGE("%s:create: SetupThreadEnv failed\n", __func__);
@@ -1813,7 +1874,8 @@ static int drain_output_buffer2_l(JNIEnv *env, IJKFF_Pipenode *node, int64_t tim
             ++*dequeue_count;
 
         if (consume_empty_output_eos(
-                node, output_buffer_index, &bufferInfo))
+                node, output_buffer_index, &bufferInfo,
+                output_eos_serial))
             return 0;
 
         if (opaque->n_buf_out) {
@@ -1841,7 +1903,7 @@ static int drain_output_buffer2_l(JNIEnv *env, IJKFF_Pipenode *node, int64_t tim
                 buf_out = &opaque->amc_buf_out[opaque->off_buf_out - 1];
                 /* new picture is the most aged, send now */
                 if (pts < buf_out->pts) {
-                    amc_fill_frame(node, frame, got_frame, output_buffer_index, SDL_AMediaCodec_getSerial(opaque->acodec), &bufferInfo);
+                    amc_fill_frame(node, frame, got_frame, output_buffer_index, SDL_AMediaCodec_getSerial(opaque->acodec), &bufferInfo, output_eos_serial);
                     opaque->last_queued_pts = pts;
                     // ALOGD("pts = %f", pts);
                 } else {
@@ -1851,7 +1913,7 @@ static int drain_output_buffer2_l(JNIEnv *env, IJKFF_Pipenode *node, int64_t tim
                     for (i = opaque->off_buf_out - 1; i >= 0; i--) {
                         buf_out = &opaque->amc_buf_out[i];
                         if (pts > buf_out->pts) {
-                            amc_fill_frame(node, frame, got_frame, buf_out->port, buf_out->acodec_serial, &buf_out->info);
+                            amc_fill_frame(node, frame, got_frame, buf_out->port, buf_out->acodec_serial, &buf_out->info, output_eos_serial);
                             opaque->last_queued_pts = buf_out->pts;
                             // ALOGD("pts = %f", buf_out->pts);
                             /* replace for sort later */
@@ -1868,21 +1930,22 @@ static int drain_output_buffer2_l(JNIEnv *env, IJKFF_Pipenode *node, int64_t tim
                         // ALOGE("buffer too small, drop picture!");
                         if (!(bufferInfo.flags & AMEDIACODEC__BUFFER_FLAG_FAKE_FRAME)) {
                             SDL_AMediaCodec_releaseOutputBuffer(opaque->acodec, output_buffer_index, false);
-                            return 0;
                         }
+                        report_output_eos(
+                            node, &bufferInfo, output_eos_serial);
+                        return 0;
                     }
                 }
             }
         } else {
-            amc_fill_frame(node, frame, got_frame, output_buffer_index, SDL_AMediaCodec_getSerial(opaque->acodec), &bufferInfo);
+            amc_fill_frame(node, frame, got_frame, output_buffer_index, SDL_AMediaCodec_getSerial(opaque->acodec), &bufferInfo, output_eos_serial);
         }
-        finish_decoder_on_output_eos(node, &bufferInfo);
     }
 
     return 0;
 }
 
-static int drain_output_buffer(JNIEnv *env, IJKFF_Pipenode *node, int64_t timeUs, int *dequeue_count, AVFrame *frame, int *got_frame)
+static int drain_output_buffer(JNIEnv *env, IJKFF_Pipenode *node, int64_t timeUs, int *dequeue_count, AVFrame *frame, int *got_frame, int *output_eos_serial)
 {
     IJKFF_Pipenode_Opaque *opaque = node->opaque;
     SDL_LockMutex(opaque->acodec_mutex);
@@ -1892,7 +1955,7 @@ static int drain_output_buffer(JNIEnv *env, IJKFF_Pipenode *node, int64_t timeUs
         SDL_CondWaitTimeout(opaque->acodec_cond, opaque->acodec_mutex, 100);
     }
 
-    int ret = drain_output_buffer_l(env, node, timeUs, dequeue_count, frame, got_frame);
+    int ret = drain_output_buffer_l(env, node, timeUs, dequeue_count, frame, got_frame, output_eos_serial);
     SDL_UnlockMutex(opaque->acodec_mutex);
     return ret;
 }
@@ -1930,12 +1993,15 @@ static int drain_output_buffer2(JNIEnv *env, IJKFF_Pipenode *node, int64_t timeU
     VideoState            *is        = ffp->is;
     AVRational            tb         = is->video_st->time_base;
     int                   got_frame  = 0;
+    int                   output_eos_serial = -1;
     int                   ret        = -1;
     double                duration;
     double                pts;
     while (ret) {
         got_frame = 0;
-        ret = drain_output_buffer2_l(env, node, timeUs, dequeue_count, frame, &got_frame);
+        ret = drain_output_buffer2_l(
+            env, node, timeUs, dequeue_count, frame, &got_frame,
+            &output_eos_serial);
 
         if (opaque->decoder->queue->abort_request) {
             if (got_frame && frame->opaque)
@@ -1973,6 +2039,8 @@ static int drain_output_buffer2(JNIEnv *env, IJKFF_Pipenode *node, int64_t timeU
                             SDL_VoutAndroid_releaseBufferProxyP(opaque->weak_vout, (SDL_AMediaCodecBufferProxy **)&frame->opaque, false);
                         }
                         av_frame_unref(frame);
+                        finish_decoder_on_eos(
+                            node, output_eos_serial);
                         return ret;
                     }
                 }
@@ -1985,6 +2053,7 @@ static int drain_output_buffer2(JNIEnv *env, IJKFF_Pipenode *node, int64_t timeU
         }
         av_frame_unref(frame);
     }
+    finish_decoder_on_eos(node, output_eos_serial);
 
     return ret;
 }
@@ -2057,6 +2126,7 @@ static int func_run_sync(IJKFF_Pipenode *node)
     int                    dequeue_count = 0;
     AVFrame               *frame    = NULL;
     int                    got_frame = 0;
+    int                    output_eos_serial = -1;
     AVRational             tb         = is->video_st->time_base;
     AVRational             frame_rate = av_guess_frame_rate(is->ic, is->video_st, NULL);
     double                 duration;
@@ -2085,7 +2155,9 @@ static int func_run_sync(IJKFF_Pipenode *node)
     while (!q->abort_request && !opaque->abort) {
         int64_t timeUs = opaque->acodec_first_dequeue_output_request ? 0 : AMC_OUTPUT_TIMEOUT_US;
         got_frame = 0;
-        ret = drain_output_buffer(env, node, timeUs, &dequeue_count, frame, &got_frame);
+        ret = drain_output_buffer(
+            env, node, timeUs, &dequeue_count, frame, &got_frame,
+            &output_eos_serial);
         if (opaque->acodec_first_dequeue_output_request) {
             SDL_LockMutex(opaque->acodec_first_dequeue_output_mutex);
             opaque->acodec_first_dequeue_output_request = false;
@@ -2121,6 +2193,8 @@ static int func_run_sync(IJKFF_Pipenode *node)
                                 SDL_VoutAndroid_releaseBufferProxyP(opaque->weak_vout, (SDL_AMediaCodecBufferProxy **)&frame->opaque, false);
                             }
                             av_frame_unref(frame);
+                            finish_decoder_on_eos(
+                                node, output_eos_serial);
                             continue;
                         }
                     }
@@ -2133,6 +2207,7 @@ static int func_run_sync(IJKFF_Pipenode *node)
             }
             av_frame_unref(frame);
         }
+        finish_decoder_on_eos(node, output_eos_serial);
     }
 
     if (opaque->fatal_error)
