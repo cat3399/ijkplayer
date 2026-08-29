@@ -25,6 +25,7 @@
 #include <errno.h>
 #include <float.h>
 #include <limits.h>
+#include <math.h>
 #include <strings.h>
 
 #include "libavutil/intreadwrite.h"
@@ -156,8 +157,12 @@ static int func_set_playback_rate(IJKFF_Pipenode *node, float rate)
     if (!(rate > 0.0f))
         return AVERROR(EINVAL);
 
-    opaque->requested_playback_rate = rate;
-    opaque->playback_rate_pending = true;
+    SDL_LockMutex(node->mutex);
+    if (fabsf(opaque->requested_playback_rate - rate) > 0.0001f) {
+        opaque->requested_playback_rate = rate;
+        opaque->playback_rate_pending = true;
+    }
+    SDL_UnlockMutex(node->mutex);
     return 0;
 }
 
@@ -1084,6 +1089,45 @@ static void apply_pending_playback_rate(
     }
 }
 
+static bool consume_empty_output_eos(
+    IJKFF_Pipenode *node,
+    ssize_t output_buffer_index,
+    const SDL_AMediaCodecBufferInfo *buffer_info)
+{
+    IJKFF_Pipenode_Opaque *opaque = node->opaque;
+    Decoder *decoder = opaque->decoder;
+
+    if (!(buffer_info->flags & AMEDIACODEC__BUFFER_FLAG_END_OF_STREAM) ||
+        buffer_info->size > 0)
+        return false;
+
+    if (!(buffer_info->flags & AMEDIACODEC__BUFFER_FLAG_FAKE_FRAME)) {
+        SDL_AMediaCodec_releaseOutputBuffer(
+            opaque->acodec, output_buffer_index, false);
+    }
+    if (decoder->pkt_serial == decoder->queue->serial) {
+        decoder->finished = decoder->pkt_serial;
+        ALOGI("MediaCodec: output EOS, serial=%d\n", decoder->pkt_serial);
+    }
+    return true;
+}
+
+static void finish_decoder_on_output_eos(
+    IJKFF_Pipenode *node,
+    const SDL_AMediaCodecBufferInfo *buffer_info)
+{
+    IJKFF_Pipenode_Opaque *opaque = node->opaque;
+    Decoder *decoder = opaque->decoder;
+
+    if (!(buffer_info->flags & AMEDIACODEC__BUFFER_FLAG_END_OF_STREAM))
+        return;
+    if (decoder->pkt_serial != decoder->queue->serial)
+        return;
+
+    decoder->finished = decoder->pkt_serial;
+    ALOGI("MediaCodec: output EOS, serial=%d\n", decoder->pkt_serial);
+}
+
 static int process_codec_control(
     JNIEnv *env, IJKFF_Pipenode *node, bool concurrent_output)
 {
@@ -1204,6 +1248,8 @@ static int feed_input_buffer_common(
     ssize_t input_buffer_index;
     ssize_t copy_size;
     int64_t timestamp;
+    uint32_t queue_flags;
+    bool end_of_stream;
     int ret;
 
     if (enqueue_count)
@@ -1211,7 +1257,6 @@ static int feed_input_buffer_common(
     if (queue->abort_request)
         return ACODEC_EXIT;
 
-    apply_pending_playback_rate(node);
     ret = process_codec_control(env, node, concurrent_output);
     if (ret < 0)
         return ret;
@@ -1286,7 +1331,8 @@ static int feed_input_buffer_common(
         if (ret < 0)
             return ret;
 
-        if (opaque->waiting_for_keyframe &&
+        if (decoder->pkt_temp.data && decoder->pkt_temp.size > 0 &&
+            opaque->waiting_for_keyframe &&
             !(decoder->pkt.flags & AV_PKT_FLAG_KEY)) {
             decoder->packet_pending = 0;
             return 0;
@@ -1294,8 +1340,9 @@ static int feed_input_buffer_common(
         if (decoder->pkt.flags & AV_PKT_FLAG_KEY)
             opaque->waiting_for_keyframe = false;
 
-        if (opaque->codecpar->codec_id == AV_CODEC_ID_H264 ||
-            opaque->codecpar->codec_id == AV_CODEC_ID_HEVC) {
+        if (decoder->pkt_temp.data && decoder->pkt_temp.size > 0 &&
+            (opaque->codecpar->codec_id == AV_CODEC_ID_H264 ||
+             opaque->codecpar->codec_id == AV_CODEC_ID_HEVC)) {
             ret = convert_packet_to_annexb(
                 &decoder->pkt, opaque->nal_size);
             if (ret < 0) {
@@ -1310,7 +1357,8 @@ static int feed_input_buffer_common(
             decoder->pkt_temp = decoder->pkt;
         }
     } else {
-        if (opaque->waiting_for_keyframe &&
+        if (decoder->pkt_temp.data && decoder->pkt_temp.size > 0 &&
+            opaque->waiting_for_keyframe &&
             !(decoder->pkt.flags & AV_PKT_FLAG_KEY)) {
             decoder->packet_pending = 0;
             return 0;
@@ -1319,11 +1367,7 @@ static int feed_input_buffer_common(
             opaque->waiting_for_keyframe = false;
     }
 
-    if (!decoder->pkt_temp.data || decoder->pkt_temp.size <= 0) {
-        decoder->packet_pending = 0;
-        decoder->finished = decoder->pkt_serial;
-        return 0;
-    }
+    end_of_stream = !decoder->pkt_temp.data || decoder->pkt_temp.size <= 0;
 
     ret = process_codec_control(env, node, concurrent_output);
     if (ret < 0)
@@ -1343,33 +1387,39 @@ static int feed_input_buffer_common(
     }
 
     SDL_AMediaCodecFake_flushFakeFrames(opaque->acodec);
-    copy_size = SDL_AMediaCodec_writeInputData(
-        opaque->acodec,
-        input_buffer_index,
-        decoder->pkt_temp.data,
-        decoder->pkt_temp.size);
-    if (copy_size == -ENOSPC) {
-        if (opaque->packet_retry_count++ > 0)
-            return AVERROR(ENOSPC);
-        ret = reserve_input_size(
-            opaque, decoder->pkt_temp.size);
-        if (ret < 0)
-            return ret;
-        ALOGW("MediaCodec input buffer too small for %d-byte access unit; "
-              "recreating with max-input-size=%d\n",
-              decoder->pkt_temp.size,
-              opaque->max_input_size);
-        request_recovery(node, AMC_RECOVERY_RECREATE);
-        return 0;
-    }
-    if (copy_size < 0 ||
-        copy_size != decoder->pkt_temp.size) {
-        if (opaque->packet_retry_count++ > 0)
-            return copy_size < 0 ? (int)copy_size : AVERROR(EIO);
-        ALOGW("MediaCodec input write failed (%zd); recreating decoder\n",
-              copy_size);
-        request_recovery(node, AMC_RECOVERY_RECREATE);
-        return 0;
+    queue_flags = 0;
+    copy_size = 0;
+    if (end_of_stream) {
+        queue_flags = AMEDIACODEC__BUFFER_FLAG_END_OF_STREAM;
+    } else {
+        copy_size = SDL_AMediaCodec_writeInputData(
+            opaque->acodec,
+            input_buffer_index,
+            decoder->pkt_temp.data,
+            decoder->pkt_temp.size);
+        if (copy_size == -ENOSPC) {
+            if (opaque->packet_retry_count++ > 0)
+                return AVERROR(ENOSPC);
+            ret = reserve_input_size(
+                opaque, decoder->pkt_temp.size);
+            if (ret < 0)
+                return ret;
+            ALOGW("MediaCodec input buffer too small for %d-byte access unit; "
+                  "recreating with max-input-size=%d\n",
+                  decoder->pkt_temp.size,
+                  opaque->max_input_size);
+            request_recovery(node, AMC_RECOVERY_RECREATE);
+            return 0;
+        }
+        if (copy_size < 0 ||
+            copy_size != decoder->pkt_temp.size) {
+            if (opaque->packet_retry_count++ > 0)
+                return copy_size < 0 ? (int)copy_size : AVERROR(EIO);
+            ALOGW("MediaCodec input write failed (%zd); recreating decoder\n",
+                  copy_size);
+            request_recovery(node, AMC_RECOVERY_RECREATE);
+            return 0;
+        }
     }
 
     timestamp = decoder->pkt_temp.pts;
@@ -1389,7 +1439,7 @@ static int feed_input_buffer_common(
             0,
             copy_size,
             timestamp,
-            0) != SDL_AMEDIA_OK) {
+            queue_flags) != SDL_AMEDIA_OK) {
         if (opaque->packet_retry_count++ > 0)
             return AVERROR_EXTERNAL;
         ALOGW("MediaCodec input queue failed; recreating decoder\n");
@@ -1402,6 +1452,17 @@ static int feed_input_buffer_common(
     decoder->packet_pending = 0;
     if (enqueue_count)
         ++*enqueue_count;
+    if (end_of_stream) {
+        ALOGI("MediaCodec: queued input EOS, serial=%d\n",
+              decoder->pkt_serial);
+    } else {
+        /*
+         * Some vendor codecs synchronously wait for stream initialization
+         * in setParameters().  Submit the first access unit before applying
+         * a runtime operating-rate change so that input can make progress.
+         */
+        apply_pending_playback_rate(node);
+    }
     return 0;
 }
 
@@ -1571,6 +1632,10 @@ static int drain_output_buffer_l(JNIEnv *env, IJKFF_Pipenode *node, int64_t time
         if (dequeue_count)
             ++*dequeue_count;
 
+        if (consume_empty_output_eos(
+                node, output_buffer_index, &bufferInfo))
+            goto done;
+
 #ifdef FFP_SHOW_AMC_VDPS
         {
             if (opaque->benchmark_start_time == 0) {
@@ -1590,6 +1655,7 @@ static int drain_output_buffer_l(JNIEnv *env, IJKFF_Pipenode *node, int64_t time
         if (!(bufferInfo.flags & AMEDIACODEC__BUFFER_FLAG_FAKE_FRAME)) {
             SDL_AMediaCodec_releaseOutputBuffer(opaque->acodec, output_buffer_index, false);
         }
+        finish_decoder_on_output_eos(node, &bufferInfo);
         goto done;
 #endif
 
@@ -1654,6 +1720,7 @@ static int drain_output_buffer_l(JNIEnv *env, IJKFF_Pipenode *node, int64_t time
         } else {
             ret = amc_fill_frame(node, frame, got_frame, output_buffer_index, SDL_AMediaCodec_getSerial(opaque->acodec), &bufferInfo);
         }
+        finish_decoder_on_output_eos(node, &bufferInfo);
     }
 
 done:
@@ -1745,6 +1812,10 @@ static int drain_output_buffer2_l(JNIEnv *env, IJKFF_Pipenode *node, int64_t tim
         if (dequeue_count)
             ++*dequeue_count;
 
+        if (consume_empty_output_eos(
+                node, output_buffer_index, &bufferInfo))
+            return 0;
+
         if (opaque->n_buf_out) {
             AMC_Buf_Out *buf_out;
             if (opaque->off_buf_out < opaque->n_buf_out) {
@@ -1805,6 +1876,7 @@ static int drain_output_buffer2_l(JNIEnv *env, IJKFF_Pipenode *node, int64_t tim
         } else {
             amc_fill_frame(node, frame, got_frame, output_buffer_index, SDL_AMediaCodec_getSerial(opaque->acodec), &bufferInfo);
         }
+        finish_decoder_on_output_eos(node, &bufferInfo);
     }
 
     return 0;
