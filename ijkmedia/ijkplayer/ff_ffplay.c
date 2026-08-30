@@ -1023,7 +1023,15 @@ static void video_image_display2(FFPlayer *ffp)
                 SDL_Delay(20);
             }
         }
-        SDL_VoutDisplayYUVOverlay(ffp->vout, vp->bmp);
+        int display_result =
+            SDL_VoutDisplayYUVOverlay(ffp->vout, vp->bmp);
+        if (display_result >= 0 && !is->paused && isfinite(vp->pts)) {
+            ijk_video_telemetry_record_presentation(
+                &ffp->video_presentation_telemetry,
+                vp->serial,
+                (int64_t)llround(vp->pts * 1000000.0),
+                av_gettime_relative());
+        }
         ffp->stat.vfps = SDL_SpeedSamplerAdd(&ffp->vfps_sampler, FFP_SHOW_VFPS_FFPLAY, "vfps[ffplay]");
         if (!ffp->first_video_frame_rendered) {
             ffp->first_video_frame_rendered = 1;
@@ -1513,6 +1521,9 @@ retry:
                 duration = media_duration_to_wall_time(
                     ffp, vp_duration(is, vp, nextvp));
                 if(!is->step && (ffp->framedrop > 0 || (ffp->framedrop && get_master_sync_type(is) != AV_SYNC_VIDEO_MASTER)) && time > is->frame_timer + duration) {
+                    is->frame_drops_late++;
+                    ijk_video_telemetry_record_late_drop(
+                        &ffp->video_presentation_telemetry);
                     frame_queue_next(&is->pictq);
                     goto retry;
                 }
@@ -3946,6 +3957,7 @@ static VideoState *stream_open(FFPlayer *ffp, const char *filename, AVInputForma
     assert(!ffp->is);
     VideoState *is;
 
+    ijk_video_telemetry_reset(&ffp->video_presentation_telemetry);
     is = av_mallocz(sizeof(VideoState));
     if (!is)
         return NULL;
@@ -4308,6 +4320,7 @@ FFPlayer *ffp_create()
     if (!ffp)
         return NULL;
 
+    ijk_video_telemetry_init(&ffp->video_presentation_telemetry);
     msg_queue_init(&ffp->msg_queue);
     ffp->af_mutex = SDL_CreateMutex();
     ffp->vf_mutex = SDL_CreateMutex();

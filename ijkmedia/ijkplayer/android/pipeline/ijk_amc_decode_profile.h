@@ -1,13 +1,21 @@
 /*
  * Copyright (c) 2026 The ijkplayer contributors
  *
- * Persistent MediaCodec capability profiles.
+ * Persistent MediaCodec capability profiles.  A profile stores a proven
+ * sustained lower bound, the immediately preceding lower bound used for
+ * graceful demotion, and an observed failure ceiling.
  */
 
 #ifndef IJK_AMC_DECODE_PROFILE_H
 #define IJK_AMC_DECODE_PROFILE_H
 
-#include "ijk_amc_decode_governor.h"
+typedef struct IJKAMCDecodeProfile {
+    double sustained_rate;
+    double fallback_rate;
+    double failed_rate;
+    unsigned int sustained_observations;
+    unsigned int failure_observations;
+} IJKAMCDecodeProfile;
 
 int ijk_amc_decode_profile_load(
     const char *directory,

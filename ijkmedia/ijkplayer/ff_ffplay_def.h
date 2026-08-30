@@ -64,6 +64,7 @@
 #include "ff_ffinc.h"
 #include "ff_ffmsg_queue.h"
 #include "ff_ffpipenode.h"
+#include "ijk_video_telemetry.h"
 #include "ijkmeta.h"
 
 #define DEFAULT_HIGH_WATER_MARK_IN_BYTES        (256 * 1024)
@@ -714,6 +715,7 @@ typedef struct FFPlayer {
 
     SDL_SpeedSampler vfps_sampler;
     SDL_SpeedSampler vdps_sampler;
+    IJKVideoPresentationTelemetry video_presentation_telemetry;
 
     /* filters */
     SDL_mutex  *vf_mutex;

@@ -342,7 +342,7 @@ static void initialize_decode_governor(IJKFF_Pipenode *node)
     snprintf(
         opaque->decode_profile_key,
         sizeof(opaque->decode_profile_key),
-        "%s|%s|codec=%d|profile=%d|level=%d|bits=%d|%dx%d|dv=%d",
+        "%s|%s|codec=%d|profile=%d|level=%d|bits=%d|%dx%d|fps=%.3f|dv=%d",
         ffp->mediacodec_device_key ? ffp->mediacodec_device_key : "",
         opaque->mcc.codec_name,
         opaque->codecpar->codec_id,
@@ -351,6 +351,7 @@ static void initialize_decode_governor(IJKFF_Pipenode *node)
         opaque->codecpar->bits_per_raw_sample,
         opaque->codecpar->width,
         opaque->codecpar->height,
+        source_rate,
         opaque->is_dolby_vision ? 1 : 0);
 
     if (ffp->mediacodec_capability_dir &&
@@ -1630,6 +1631,16 @@ static int feed_input_buffer_common(
     if (ret < 0)
         return ret;
 
+    if (atomic_load_explicit(
+            &opaque->decode_governor_active, memory_order_acquire) &&
+        ijk_amc_decode_governor_check_stall(
+            &opaque->decode_governor,
+            av_gettime_relative(),
+            is->paused || is->buffering_on ||
+                ffp_is_video_picture_queue_pressured(ffp))) {
+        ALOGW("MediaCodec adaptive: output stall, waiting for recovery keyframe\n");
+    }
+
     if (decoder->packet_pending &&
         atomic_load_explicit(
             &opaque->decode_governor_active, memory_order_acquire) &&
@@ -1873,7 +1884,8 @@ static int feed_input_buffer_common(
             &opaque->decode_governor_active, memory_order_acquire) &&
         !end_of_stream) {
         ijk_amc_decode_governor_on_input_submitted(
-            &opaque->decode_governor);
+            &opaque->decode_governor,
+            av_gettime_relative());
     }
     opaque->packet_retry_count = 0;
     decoder->packet_pending = 0;
@@ -2365,7 +2377,11 @@ static int handle_decoded_frame(
     int ret = 0;
 
     if (begin_decode_governor_output(opaque)) {
+        int64_t output_now_us = av_gettime_relative();
+
         if (is->paused) {
+            ijk_amc_decode_governor_on_decoder_output(
+                &opaque->decode_governor, output_now_us);
             /* Keep normal picture-queue backpressure while paused. */
             ijk_amc_decode_governor_reset_estimator(
                 &opaque->decode_governor);
@@ -2377,8 +2393,9 @@ static int handle_decoded_frame(
                     &opaque->decode_governor,
                     pts,
                     ffp_get_master_clock(is),
-                    av_gettime_relative(),
-                    queue_pressured);
+                    output_now_us,
+                    queue_pressured,
+                    &ffp->video_presentation_telemetry);
 
             adaptive_observed = true;
             ffp->stat.decode_frame_count++;
@@ -2389,15 +2406,22 @@ static int handle_decoded_frame(
                     true,
                     memory_order_release);
             }
-            if (action.target_changed || action.recovery_requested) {
+            if (action.target_changed) {
                 ALOGI(
-                    "MediaCodec adaptive: target=%.3f media_rate=%.3f "
-                    "lateness=%.3f recovery=%d\n",
+                    "MediaCodec adaptive: state=%d target=%.3f "
+                    "decoder=%.3f present=%.3f media=%.3f p95=%.3f "
+                    "display-late=%.3f\n",
+                    action.assessment,
                     action.target_rate,
+                    action.decoder_rate,
+                    action.presentation_rate,
                     action.measured_media_rate,
-                    action.wall_lateness,
-                    action.recovery_requested ? 1 : 0);
+                    action.presentation_interval_p95,
+                    action.display_lateness);
             }
+        } else {
+            ijk_amc_decode_governor_on_decoder_output(
+                &opaque->decode_governor, output_now_us);
         }
         end_decode_governor_output(opaque);
     }
