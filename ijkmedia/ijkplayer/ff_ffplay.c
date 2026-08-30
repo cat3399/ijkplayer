@@ -28,6 +28,7 @@
  */
 
 #include "config.h"
+#include <float.h>
 #include <inttypes.h>
 #include <math.h>
 #include <limits.h>
@@ -1267,17 +1268,40 @@ static double get_master_clock(VideoState *is)
     return val;
 }
 
-static void check_external_clock_speed(VideoState *is) {
+static double ffp_playback_rate(const FFPlayer *ffp)
+{
+    return ffp && isfinite(ffp->pf_playback_rate) &&
+                   ffp->pf_playback_rate > 0.0f
+               ? ffp->pf_playback_rate
+               : 1.0;
+}
+
+static double media_duration_to_wall_time(
+    const FFPlayer *ffp, double media_duration)
+{
+    return media_duration / ffp_playback_rate(ffp);
+}
+
+static void check_external_clock_speed(FFPlayer *ffp, VideoState *is) {
+   double nominal_speed = ffp_playback_rate(ffp);
+   double minimum_speed = nominal_speed * EXTERNAL_CLOCK_SPEED_MIN;
+   double maximum_speed = nominal_speed * EXTERNAL_CLOCK_SPEED_MAX;
+   double speed_step = nominal_speed * EXTERNAL_CLOCK_SPEED_STEP;
+
    if ((is->video_stream >= 0 && is->videoq.nb_packets <= EXTERNAL_CLOCK_MIN_FRAMES) ||
        (is->audio_stream >= 0 && is->audioq.nb_packets <= EXTERNAL_CLOCK_MIN_FRAMES)) {
-       set_clock_speed(&is->extclk, FFMAX(EXTERNAL_CLOCK_SPEED_MIN, is->extclk.speed - EXTERNAL_CLOCK_SPEED_STEP));
+       set_clock_speed(&is->extclk, FFMAX(minimum_speed, is->extclk.speed - speed_step));
    } else if ((is->video_stream < 0 || is->videoq.nb_packets > EXTERNAL_CLOCK_MAX_FRAMES) &&
               (is->audio_stream < 0 || is->audioq.nb_packets > EXTERNAL_CLOCK_MAX_FRAMES)) {
-       set_clock_speed(&is->extclk, FFMIN(EXTERNAL_CLOCK_SPEED_MAX, is->extclk.speed + EXTERNAL_CLOCK_SPEED_STEP));
-   } else {
+       set_clock_speed(&is->extclk, FFMIN(maximum_speed, is->extclk.speed + speed_step));
+    } else {
        double speed = is->extclk.speed;
-       if (speed != 1.0)
-           set_clock_speed(&is->extclk, speed + EXTERNAL_CLOCK_SPEED_STEP * (1.0 - speed) / fabs(1.0 - speed));
+       if (speed < nominal_speed - DBL_EPSILON)
+           set_clock_speed(
+               &is->extclk, FFMIN(nominal_speed, speed + speed_step));
+       else if (speed > nominal_speed + DBL_EPSILON)
+           set_clock_speed(
+               &is->extclk, FFMAX(nominal_speed, speed - speed_step));
    }
 }
 
@@ -1362,27 +1386,29 @@ static void step_to_next_frame_l(FFPlayer *ffp)
         stream_toggle_pause_l(ffp, 0);
 }
 
-static double compute_target_delay(FFPlayer *ffp, double delay, VideoState *is)
+static double compute_target_delay(FFPlayer *ffp, double media_delay, VideoState *is)
 {
-    double sync_threshold, diff = 0;
+    double delay = media_duration_to_wall_time(ffp, media_delay);
+    double sync_threshold, diff = 0, wall_diff = 0;
 
     /* update delay to follow master synchronisation source */
     if (get_master_sync_type(is) != AV_SYNC_VIDEO_MASTER) {
         /* if video is slave, we try to correct big delays by
            duplicating or deleting a frame */
         diff = get_clock(&is->vidclk) - get_master_clock(is);
+        wall_diff = diff / ffp_playback_rate(ffp);
 
         /* skip or repeat frame. We take into account the
            delay to compute the threshold. I still don't know
            if it is the best guess */
         sync_threshold = FFMAX(AV_SYNC_THRESHOLD_MIN, FFMIN(AV_SYNC_THRESHOLD_MAX, delay));
         /* -- by bbcallen: replace is->max_frame_duration with AV_NOSYNC_THRESHOLD */
-        if (!isnan(diff) && fabs(diff) < AV_NOSYNC_THRESHOLD) {
-            if (diff <= -sync_threshold)
-                delay = FFMAX(0, delay + diff);
-            else if (diff >= sync_threshold && delay > AV_SYNC_FRAMEDUP_THRESHOLD)
-                delay = delay + diff;
-            else if (diff >= sync_threshold)
+        if (!isnan(wall_diff) && fabs(diff) < AV_NOSYNC_THRESHOLD) {
+            if (wall_diff <= -sync_threshold)
+                delay = FFMAX(0, delay + wall_diff);
+            else if (wall_diff >= sync_threshold && delay > AV_SYNC_FRAMEDUP_THRESHOLD)
+                delay = delay + wall_diff;
+            else if (wall_diff >= sync_threshold)
                 delay = 2 * delay;
         }
     }
@@ -1427,7 +1453,7 @@ static void video_refresh(FFPlayer *opaque, double *remaining_time)
     Frame *sp, *sp2;
 
     if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)
-        check_external_clock_speed(is);
+        check_external_clock_speed(ffp, is);
 
     if (!ffp->display_disable && is->show_mode != SHOW_MODE_VIDEO && is->audio_st) {
         time = av_gettime_relative() / 1000000.0;
@@ -1484,7 +1510,8 @@ retry:
 
             if (frame_queue_nb_remaining(&is->pictq) > 1) {
                 Frame *nextvp = frame_queue_peek_next(&is->pictq);
-                duration = vp_duration(is, vp, nextvp);
+                duration = media_duration_to_wall_time(
+                    ffp, vp_duration(is, vp, nextvp));
                 if(!is->step && (ffp->framedrop > 0 || (ffp->framedrop && get_master_sync_type(is) != AV_SYNC_VIDEO_MASTER)) && time > is->frame_timer + duration) {
                     frame_queue_next(&is->pictq);
                     goto retry;
@@ -2816,6 +2843,24 @@ reload:
     return resampled_data_size;
 }
 
+static double audio_buffered_media_duration(
+    FFPlayer *ffp, VideoState *is)
+{
+    double buffered_output_duration =
+        (double)is->audio_write_buf_size / is->audio_tgt.bytes_per_sec +
+        SDL_AoutGetLatencySeconds(ffp->aout);
+
+#if defined(__ANDROID__)
+    if (ffp->soundtouch_enable && is->handle &&
+        fabs(ffp_playback_rate(ffp) - 1.0) > FLT_EPSILON) {
+        return buffered_output_duration * ffp_playback_rate(ffp) +
+               ijk_soundtouch_get_unprocessed_duration(
+                   is->handle, is->audio_src.freq);
+    }
+#endif
+    return buffered_output_duration;
+}
+
 /* prepare a new audio buffer */
 static void sdl_audio_callback(void *opaque, Uint8 *stream, int len)
 {
@@ -2832,7 +2877,10 @@ static void sdl_audio_callback(void *opaque, Uint8 *stream, int len)
     if (ffp->pf_playback_rate_changed) {
         ffp->pf_playback_rate_changed = 0;
 #if defined(__ANDROID__)
-        if (!ffp->soundtouch_enable) {
+        if (ffp->soundtouch_enable) {
+            ijk_soundtouch_reset(is->handle);
+            is->audio_buf_index = is->audio_buf_size;
+        } else {
             SDL_AoutSetPlaybackRate(ffp->aout, ffp->pf_playback_rate);
         }
 #else
@@ -2864,6 +2912,10 @@ static void sdl_audio_callback(void *opaque, Uint8 *stream, int len)
             // stream += len;
             // len = 0;
             SDL_AoutFlushAudio(ffp->aout);
+#if defined(__ANDROID__)
+            if (ffp->soundtouch_enable)
+                ijk_soundtouch_reset(is->handle);
+#endif
             break;
         }
         len1 = is->audio_buf_size - is->audio_buf_index;
@@ -2883,7 +2935,11 @@ static void sdl_audio_callback(void *opaque, Uint8 *stream, int len)
     is->audio_write_buf_size = is->audio_buf_size - is->audio_buf_index;
     /* Let's assume the audio driver that is used by SDL has two periods. */
     if (!isnan(is->audio_clock)) {
-        set_clock_at(&is->audclk, is->audio_clock - (double)(is->audio_write_buf_size) / is->audio_tgt.bytes_per_sec - SDL_AoutGetLatencySeconds(ffp->aout), is->audio_clock_serial, ffp->audio_callback_time / 1000000.0);
+        set_clock_at(&is->audclk,
+                     is->audio_clock -
+                         audio_buffered_media_duration(ffp, is),
+                     is->audio_clock_serial,
+                     ffp->audio_callback_time / 1000000.0);
         sync_clock_to_slave(&is->extclk, &is->audclk);
     }
     if (!ffp->first_audio_frame_rendered) {
@@ -3936,6 +3992,9 @@ static VideoState *stream_open(FFPlayer *ffp, const char *filename, AVInputForma
     init_clock(&is->vidclk, &is->videoq.serial);
     init_clock(&is->audclk, &is->audioq.serial);
     init_clock(&is->extclk, &is->extclk.serial);
+    is->vidclk.speed = ffp_playback_rate(ffp);
+    is->audclk.speed = ffp_playback_rate(ffp);
+    is->extclk.speed = ffp_playback_rate(ffp);
     is->audio_clock_serial = -1;
     if (ffp->startup_volume < 0)
         av_log(NULL, AV_LOG_WARNING, "-volume=%d < 0, setting to 0\n", ffp->startup_volume);
@@ -4828,6 +4887,20 @@ int ffp_queue_picture(FFPlayer *ffp, AVFrame *src_frame, double pts, double dura
     return queue_picture(ffp, src_frame, pts, duration, pos, serial);
 }
 
+bool ffp_is_video_picture_queue_pressured(FFPlayer *ffp)
+{
+    FrameQueue *queue;
+    int remaining;
+
+    if (!ffp || !ffp->is)
+        return false;
+    queue = &ffp->is->pictq;
+    SDL_LockMutex(queue->mutex);
+    remaining = queue->size - queue->rindex_shown;
+    SDL_UnlockMutex(queue->mutex);
+    return remaining >= FFMAX(1, queue->max_size - 1);
+}
+
 int ffp_get_master_sync_type(VideoState *is)
 {
     return get_master_sync_type(is);
@@ -5151,12 +5224,19 @@ void ffp_update_dolby_audio_state(FFPlayer *ffp,
 
 void ffp_set_playback_rate(FFPlayer *ffp, float rate)
 {
-    if (!ffp)
+    if (!ffp || !isfinite(rate) || rate <= 0.0f)
         return;
 
     av_log(ffp, AV_LOG_INFO, "Playback rate: %f\n", rate);
     ffp->pf_playback_rate = rate;
     ffp->pf_playback_rate_changed = 1;
+    if (ffp->is && ffp->is->play_mutex) {
+        SDL_LockMutex(ffp->is->play_mutex);
+        set_clock_speed(&ffp->is->audclk, rate);
+        set_clock_speed(&ffp->is->vidclk, rate);
+        set_clock_speed(&ffp->is->extclk, rate);
+        SDL_UnlockMutex(ffp->is->play_mutex);
+    }
     ffpipenode_set_playback_rate(ffp->node_vdec, rate);
 }
 

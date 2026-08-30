@@ -26,6 +26,8 @@
 
 void* ijk_soundtouch_create();
 int ijk_soundtouch_translate(void *handle, short* data, float speed, float pitch, int len, int bytes_per_sample, int n_channel, int n_sampleRate);
+double ijk_soundtouch_get_unprocessed_duration(void *handle, int sample_rate);
+void ijk_soundtouch_reset(void *handle);
 void ijk_soundtouch_destroy(void *handle);
 
 #endif /* IJKSOUNDTOUCHWRAP_H */

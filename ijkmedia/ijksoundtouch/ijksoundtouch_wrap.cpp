@@ -27,6 +27,8 @@ using namespace std;
 using namespace soundtouch;
 extern "C" void* ijk_soundtouch_create();
 extern "C" int ijk_soundtouch_translate(void *handle, short* data, float speed, float pitch, int len, int bytes_per_sample, int n_channel, int n_sampleRate);
+extern "C" double ijk_soundtouch_get_unprocessed_duration(void *handle, int sample_rate);
+extern "C" void ijk_soundtouch_reset(void *handle);
 extern "C" void ijk_soundtouch_destroy(void *handle);
 
 void* ijk_soundtouch_create() {
@@ -56,6 +58,19 @@ int ijk_soundtouch_translate(void *handle, short* data, float speed, float pitch
     } while (nb != 0);
 
     return pcm_data_size;
+}
+
+double ijk_soundtouch_get_unprocessed_duration(void *handle, int sample_rate) {
+    SoundTouch *handle_ptr = (SoundTouch*)handle;
+    if (handle_ptr == NULL || sample_rate <= 0)
+        return 0.0;
+    return (double)handle_ptr->numUnprocessedSamples() / sample_rate;
+}
+
+void ijk_soundtouch_reset(void *handle) {
+    SoundTouch *handle_ptr = (SoundTouch*)handle;
+    if (handle_ptr != NULL)
+        handle_ptr->clear();
 }
 
 void ijk_soundtouch_destroy(void *handle) {

@@ -55,7 +55,13 @@ add_library(${CMAKE_PROJECT_NAME}
     ${SOURCE_SOUNDTOUCH}
 )
 
-target_link_options(${CMAKE_PROJECT_NAME} PRIVATE "-Wl,-z,max-page-size=16384")
+target_link_options(${CMAKE_PROJECT_NAME} PRIVATE
+    "-Wl,-z,max-page-size=16384"
+    # FFmpeg's AArch64 assembly directly addresses internal tables.  Match
+    # FFmpeg's own shared-library link policy when embedding its static
+    # archives so those references are bound inside libijkplayer.
+    "-Wl,-Bsymbolic"
+)
 set(FFMPEG_LIB_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third-libs/ijkffmpeg/ijkffmpeg-${ARCH}/lib)
 set(OPENSSL_LIB_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third-libs/openssl/openssl-${ARCH}/lib)
 set(SOUNDTOUCH_LIB_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third-libs/soundtouch/soundtouch-${ARCH}/lib)

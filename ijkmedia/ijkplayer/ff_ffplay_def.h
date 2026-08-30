@@ -683,6 +683,9 @@ typedef struct FFPlayer {
     int mediacodec_mpeg4;
     int mediacodec_handle_resolution_change;
     int mediacodec_auto_rotate;
+    int mediacodec_adaptive_playback;
+    char *mediacodec_capability_dir;
+    char *mediacodec_device_key;
 
     int dolby_vision_profile;
     int dolby_vision_level;
@@ -842,6 +845,9 @@ inline static void ffp_reset_internal(FFPlayer *ffp)
     ffp->mediacodec_mpeg2               = 0; // option
     ffp->mediacodec_handle_resolution_change = 0; // option
     ffp->mediacodec_auto_rotate         = 0; // option
+    ffp->mediacodec_adaptive_playback   = 1; // option
+    av_freep(&ffp->mediacodec_capability_dir);
+    av_freep(&ffp->mediacodec_device_key);
 
     ffp->dolby_vision_profile           = 0;
     ffp->dolby_vision_level             = 0;
