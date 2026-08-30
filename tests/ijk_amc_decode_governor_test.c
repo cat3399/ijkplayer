@@ -354,7 +354,7 @@ static void test_sparse_output_is_overload_not_discontinuity(void)
     assert(!ijk_amc_decode_governor_recovery_pending(&governor));
 }
 
-static void test_failed_confirmed_rate_demotes_to_fallback(void)
+static void test_failed_confirmed_rate_demotes_and_locks_ceiling(void)
 {
     IJKAMCDecodeProfile cached = {
         .sustained_rate = 30.0,
@@ -367,6 +367,7 @@ static void test_failed_confirmed_rate_demotes_to_fallback(void)
     IJKAMCOutputAction action;
     int64_t now_us = 1000000;
     double pts = 0.0;
+    unsigned int index;
 
     ijk_video_telemetry_init(&telemetry);
     ijk_amc_decode_governor_init(
@@ -387,6 +388,18 @@ static void test_failed_confirmed_rate_demotes_to_fallback(void)
     assert(current.fallback_rate == 0.0);
     assert(fabs(current.failed_rate - 30.0) < 0.01);
     assert(current.failure_observations == 1);
+
+    /* Once a candidate has failed, stable playback at the fallback must not
+     * trigger another probe toward the known failure ceiling. */
+    for (index = 0; index < 5; ++index) {
+        action = emit_window(
+            &governor, &telemetry, &now_us, &pts, 27.0, 1, 1.0);
+        assert(action.assessment == IJK_AMC_CAPACITY_STABLE);
+        assert(!action.target_changed);
+        assert(fabs(
+            ijk_amc_decode_governor_get_target_rate(&governor) - 27.0) <
+            0.01);
+    }
 }
 
 static void test_stall_watchdog_is_separate_from_capacity(void)
@@ -469,7 +482,7 @@ int main(int argc, char **argv)
     test_neutral_window_breaks_overload_sequence();
     test_unvalidated_neutral_candidate_rolls_back();
     test_sparse_output_is_overload_not_discontinuity();
-    test_failed_confirmed_rate_demotes_to_fallback();
+    test_failed_confirmed_rate_demotes_and_locks_ceiling();
     test_stall_watchdog_is_separate_from_capacity();
     test_output_pacing_has_nonzero_pressure_threshold();
     test_profile_round_trip(argv[1]);

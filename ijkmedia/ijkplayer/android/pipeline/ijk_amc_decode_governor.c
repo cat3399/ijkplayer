@@ -42,7 +42,6 @@
 #define IJK_AMC_RUNNING_OUTPUT_STALL_US           1500000LL
 #define IJK_AMC_STALL_MIN_PENDING_INPUTS          3U
 #define IJK_AMC_RECOVERY_KEYFRAME_WALL_LEEWAY     0.250
-#define IJK_AMC_PROBE_STOP_GAP                    0.50
 #define IJK_AMC_MIN_PROBE_DELTA                   0.25
 
 static double clamp_double(double value, double minimum, double maximum)
@@ -509,25 +508,16 @@ static double choose_probe_target(
     double target,
     double required)
 {
-    double next_target;
-    double gap;
-
     if (target >= required - 0.001)
         return target;
-    next_target = fmin(required, target + probe_step(governor));
-    if (!(governor->failed_rate > target + 0.001))
-        return next_target;
 
-    gap = governor->failed_rate - target;
-    if (gap <= IJK_AMC_PROBE_STOP_GAP)
+    /* A confirmed failure terminates discovery for this profile.  Keep the
+     * last proven sustained rate instead of repeatedly approaching the same
+     * decoder cliff from below. */
+    if (governor->failed_rate > 0.0)
         return target;
-    next_target = fmin(next_target, target + gap * 0.5);
-    next_target = fmin(
-        next_target,
-        governor->failed_rate - IJK_AMC_MIN_PROBE_DELTA);
-    return next_target > target + IJK_AMC_MIN_PROBE_DELTA
-               ? next_target
-               : target;
+
+    return fmin(required, target + probe_step(governor));
 }
 
 static void confirm_target(
