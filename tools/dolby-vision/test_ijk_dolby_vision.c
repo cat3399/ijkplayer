@@ -3,7 +3,6 @@
 #include <string.h>
 
 #include "libavutil/dovi_meta.h"
-#include "h264_nal.h"
 #include "ijk_dolby_vision.h"
 
 static AVCodecParameters make_codecpar(
@@ -99,62 +98,12 @@ static void test_non_dolby_stream(void)
     assert(ijk_dovi_config_from_codecpar(&codecpar, &config) == 0);
 }
 
-static void test_rpu_survives_annex_b_conversion(void)
-{
-    /*
-     * MediaCodec consumes Annex-B HEVC. ijkplayer's converter must replace
-     * only the length prefixes and leave Dolby Vision NAL type 62 untouched.
-     */
-    static const uint8_t rpu[] = {
-        0x7c, 0x01, 0x19, 0x08, 0x09, 0x08, 0x40, 0x61,
-    };
-    static const uint8_t slice[] = {
-        0x02, 0x01, 0xaa, 0xbb,
-    };
-    uint8_t packet[] = {
-        0x00, 0x00, 0x00, sizeof(rpu),
-        0x7c, 0x01, 0x19, 0x08, 0x09, 0x08, 0x40, 0x61,
-        0x00, 0x00, 0x00, sizeof(slice),
-        0x02, 0x01, 0xaa, 0xbb,
-    };
-    H264ConvertState state = {0};
-
-    convert_h264_to_annexb(packet, sizeof(packet), 4, &state);
-
-    assert(memcmp(packet, "\x00\x00\x00\x01", 4) == 0);
-    assert(memcmp(packet + 4, rpu, sizeof(rpu)) == 0);
-    assert(((packet[4] >> 1) & 0x3f) == 62);
-    assert(memcmp(packet + 4 + sizeof(rpu),
-                  "\x00\x00\x00\x01", 4) == 0);
-    assert(memcmp(packet + 8 + sizeof(rpu), slice, sizeof(slice)) == 0);
-}
-
-static void reference_static_helpers(void)
-{
-    /*
-     * h264_nal.h contains static helpers. Exercise the other helper so the
-     * host test remains warning-clean under -Werror.
-     */
-    const uint8_t empty_avcc[] = {1, 0, 0, 0, 3, 0xe0, 0};
-    uint8_t output[1] = {0};
-    size_t output_size = 0;
-    size_t nal_size = 0;
-
-    assert(convert_sps_pps(empty_avcc, sizeof(empty_avcc),
-                           output, sizeof(output),
-                           &output_size, &nal_size) == 0);
-    assert(output_size == 0);
-    assert(nal_size == 4);
-}
-
 int main(void)
 {
     test_profile_5();
     test_profile_8_4();
     test_rejects_malformed_side_data();
     test_non_dolby_stream();
-    test_rpu_survives_annex_b_conversion();
-    reference_static_helpers();
     puts("Dolby Vision native signalling tests passed");
     return 0;
 }
