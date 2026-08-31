@@ -1327,6 +1327,25 @@ static void stream_seek(VideoState *is, int64_t pos, int64_t rel, int seek_by_by
     SDL_CondSignal(is->continue_read_thread);
 }
 
+static void arm_accurate_seek(FFPlayer *ffp, int64_t seek_target)
+{
+    VideoState *is = ffp->is;
+
+    is->seek_pos = seek_target;
+    if (!ffp->enable_accurate_seek)
+        return;
+
+    is->drop_aframe_count = 0;
+    is->drop_vframe_count = 0;
+    SDL_LockMutex(is->accurate_seek_mutex);
+    is->accurate_seek_start_time = 0;
+    is->video_accurate_seek_req = is->video_stream >= 0;
+    is->audio_accurate_seek_req = is->audio_stream >= 0;
+    SDL_CondSignal(is->audio_accurate_seek_cond);
+    SDL_CondSignal(is->video_accurate_seek_cond);
+    SDL_UnlockMutex(is->accurate_seek_mutex);
+}
+
 /* pause or resume the video */
 static void stream_toggle_pause_l(FFPlayer *ffp, int pause_on)
 {
@@ -3334,6 +3353,47 @@ static int is_realtime(AVFormatContext *s)
     return 0;
 }
 
+static int64_t ffp_buffered_media_duration_ms(const FFPlayer *ffp)
+{
+    const VideoState *is = ffp->is;
+    int audio_duration_valid =
+        is->audio_st && is->audio_st->time_base.num > 0 &&
+        is->audio_st->time_base.den > 0 &&
+        ffp->stat.audio_cache.duration > 0;
+    int video_duration_valid =
+        is->video_st && is->video_st->time_base.num > 0 &&
+        is->video_st->time_base.den > 0 &&
+        ffp->stat.video_cache.duration > 0;
+
+    if (is->audio_st && is->video_st) {
+        if (!audio_duration_valid || !video_duration_valid)
+            return -1;
+        return IJKMIN(ffp->stat.audio_cache.duration,
+                      ffp->stat.video_cache.duration);
+    }
+    if (audio_duration_valid)
+        return ffp->stat.audio_cache.duration;
+    if (video_duration_valid)
+        return ffp->stat.video_cache.duration;
+    return -1;
+}
+
+static int ffp_fallback_packet_target_reached(FFPlayer *ffp)
+{
+    VideoState *is = ffp->is;
+    int min_packets = ffp->load_control.config.fallback_min_packets;
+
+    return stream_has_enough_packets(
+               is->audio_st, is->audio_stream, &is->audioq, min_packets) &&
+           stream_has_enough_packets(
+               is->video_st, is->video_stream, &is->videoq, min_packets) &&
+           stream_has_enough_packets(
+               is->subtitle_st,
+               is->subtitle_stream,
+               &is->subtitleq,
+               min_packets);
+}
+
 /* this thread gets the stream from the disk or the network */
 static int read_thread(void *arg)
 {
@@ -3354,6 +3414,8 @@ static int read_thread(void *arg)
     int64_t prev_io_tick_counter = 0;
     int64_t io_tick_counter = 0;
     int init_ijkmeta = 0;
+    int initial_position_requested = 0;
+    int initial_position_handled = 0;
 
     if (!wait_mutex) {
         av_log(NULL, AV_LOG_FATAL, "SDL_CreateMutex(): %s\n", SDL_GetError());
@@ -3396,6 +3458,11 @@ static int read_thread(void *arg)
 
     av_dict_set_intptr_compat(&ffp->format_opts, "video_cache_ptr", (uintptr_t)&ffp->stat.video_cache, 0);
     av_dict_set_intptr_compat(&ffp->format_opts, "audio_cache_ptr", (uintptr_t)&ffp->stat.audio_cache, 0);
+    if (ffp->initial_position_ms > 0) {
+        initial_position_requested = 1;
+        ffp->start_time = milliseconds_to_fftime(ffp->initial_position_ms);
+        av_dict_set_int(&ffp->format_opts, "initial_position", ffp->start_time, 0);
+    }
     err = avformat_open_input(&ic, is->filename, is->iformat, &ffp->format_opts);
     if (err < 0) {
         print_error(is->filename, err);
@@ -3406,6 +3473,14 @@ static int read_thread(void *arg)
 
     if (scan_all_pmts_set)
         av_dict_set(&ffp->format_opts, "scan_all_pmts", NULL, AV_DICT_MATCH_CASE);
+
+    if (initial_position_requested) {
+        initial_position_handled =
+            !av_dict_get(ffp->format_opts, "initial_position", NULL,
+                         AV_DICT_MATCH_CASE);
+        av_dict_set(&ffp->format_opts, "initial_position", NULL,
+                    AV_DICT_MATCH_CASE);
+    }
 
     if ((t = av_dict_get(ffp->format_opts, "", NULL, AV_DICT_IGNORE_SUFFIX))) {
         av_log(NULL, AV_LOG_ERROR, "Option %s not found.\n", t->key);
@@ -3474,7 +3549,7 @@ static int read_thread(void *arg)
 
 #endif
     /* if seeking requested, we execute it */
-    if (ffp->start_time != AV_NOPTS_VALUE) {
+    if (ffp->start_time != AV_NOPTS_VALUE && !initial_position_handled) {
         int64_t timestamp;
 
         timestamp = ffp->start_time;
@@ -3485,6 +3560,8 @@ static int read_thread(void *arg)
         if (ret < 0) {
             av_log(NULL, AV_LOG_WARNING, "%s: could not seek to position %0.3f\n",
                     is->filename, (double)timestamp / AV_TIME_BASE);
+        } else {
+            initial_position_handled = 1;
         }
     }
 
@@ -3597,6 +3674,14 @@ static int read_thread(void *arg)
         assert("invalid streams");
     }
 
+    if (initial_position_handled) {
+        int64_t timestamp = ffp->start_time;
+
+        if (ic->start_time != AV_NOPTS_VALUE)
+            timestamp += ic->start_time;
+        arm_accurate_seek(ffp, timestamp);
+    }
+
     if (ffp->infinite_buffer < 0 && is->realtime)
         ffp->infinite_buffer = 1;
 
@@ -3618,11 +3703,6 @@ static int read_thread(void *arg)
         ffp_notify_msg1(ffp, FFP_REQ_START);
         ffp->auto_resume = 0;
     }
-    /* offset should be seeked*/
-    if (ffp->seek_at_start > 0) {
-        ffp_seek_to_l(ffp, (long)(ffp->seek_at_start));
-    }
-
     for (;;) {
         if (is->abort_request)
             break;
@@ -3725,18 +3805,9 @@ static int read_thread(void *arg)
                 is->latest_audio_seek_load_serial = is->audioq.serial;
                 is->latest_seek_load_start_at = av_gettime();
             }
-            ffp->dcc.current_high_water_mark_in_ms = ffp->dcc.first_high_water_mark_in_ms;
-            if (ffp->enable_accurate_seek) {
-                is->drop_aframe_count = 0;
-                is->drop_vframe_count = 0;
-                SDL_LockMutex(is->accurate_seek_mutex);
-                is->accurate_seek_start_time = 0;
-                is->video_accurate_seek_req = is->video_stream >= 0;
-                is->audio_accurate_seek_req = is->audio_stream >= 0;
-                SDL_CondSignal(is->audio_accurate_seek_cond);
-                SDL_CondSignal(is->video_accurate_seek_cond);
-                SDL_UnlockMutex(is->accurate_seek_mutex);
-            }
+            ffp_statistic_l(ffp);
+            ijk_load_control_reset(&ffp->load_control);
+            arm_accurate_seek(ffp, seek_target);
             is->seek_req = 0;
             is->queue_attachments_req = 1;
             is->eof = 0;
@@ -3772,24 +3843,46 @@ static int read_thread(void *arg)
             is->queue_attachments_req = 0;
         }
 
-        /* if the queue are full, no need to read more */
-        if (ffp->infinite_buffer<1 && !is->seek_req &&
+        /* Pause network reads according to buffered playout time. */
+        if (ffp->infinite_buffer < 1 && !is->seek_req) {
+            int pause_loading;
+
 #ifdef FFP_MERGE
-              (is->audioq.size + is->videoq.size + is->subtitleq.size > MAX_QUEUE_SIZE
+            pause_loading =
+                is->audioq.size + is->videoq.size + is->subtitleq.size >
+                    MAX_QUEUE_SIZE ||
+                (stream_has_enough_packets(
+                     is->audio_st,
+                     is->audio_stream,
+                     &is->audioq,
+                     MIN_FRAMES) &&
+                 stream_has_enough_packets(
+                     is->video_st,
+                     is->video_stream,
+                     &is->videoq,
+                     MIN_FRAMES) &&
+                 stream_has_enough_packets(
+                     is->subtitle_st,
+                     is->subtitle_stream,
+                     &is->subtitleq,
+                     MIN_FRAMES));
 #else
-              (is->audioq.size + is->videoq.size + is->subtitleq.size > ffp->dcc.max_buffer_size
+            pause_loading = !ijk_load_control_should_continue_loading(
+                &ffp->load_control,
+                ffp_buffered_media_duration_ms(ffp),
+                is->audioq.size + is->videoq.size + is->subtitleq.size,
+                ffp_fallback_packet_target_reached(ffp),
+                ffp_playback_rate(ffp));
 #endif
-            || (   stream_has_enough_packets(is->audio_st, is->audio_stream, &is->audioq, MIN_FRAMES)
-                && stream_has_enough_packets(is->video_st, is->video_stream, &is->videoq, MIN_FRAMES)
-                && stream_has_enough_packets(is->subtitle_st, is->subtitle_stream, &is->subtitleq, MIN_FRAMES)))) {
-            if (!is->eof) {
-                ffp_toggle_buffering(ffp, 0);
+            if (pause_loading) {
+                if (!is->eof)
+                    ffp_toggle_buffering(ffp, 0);
+                /* wait 10 ms */
+                SDL_LockMutex(wait_mutex);
+                SDL_CondWaitTimeout(is->continue_read_thread, wait_mutex, 10);
+                SDL_UnlockMutex(wait_mutex);
+                continue;
             }
-            /* wait 10 ms */
-            SDL_LockMutex(wait_mutex);
-            SDL_CondWaitTimeout(is->continue_read_thread, wait_mutex, 10);
-            SDL_UnlockMutex(wait_mutex);
-            continue;
         }
         if ((!is->paused || completed) &&
             (!is->audio_st || (is->auddec.finished == is->audioq.serial && frame_queue_nb_remaining(&is->sampq) == 0)) &&
@@ -3926,7 +4019,6 @@ static int read_thread(void *arg)
             if ((!ffp->first_video_frame_rendered && is->video_st) || (!ffp->first_audio_frame_rendered && is->audio_st)) {
                 if (abs((int)(io_tick_counter - prev_io_tick_counter)) > FAST_BUFFERING_CHECK_PER_MILLISECONDS) {
                     prev_io_tick_counter = io_tick_counter;
-                    ffp->dcc.current_high_water_mark_in_ms = ffp->dcc.first_high_water_mark_in_ms;
                     ffp_check_buffering_l(ffp);
                 }
             } else {
@@ -4994,121 +5086,78 @@ void ffp_statistic_l(FFPlayer *ffp)
 
 void ffp_check_buffering_l(FFPlayer *ffp)
 {
-    VideoState *is            = ffp->is;
-    int hwm_in_ms             = ffp->dcc.current_high_water_mark_in_ms; // use fast water mark for first loading
-    int buf_size_percent      = -1;
-    int buf_time_percent      = -1;
-    int hwm_in_bytes          = ffp->dcc.high_water_mark_in_bytes;
-    int need_start_buffering  = 0;
-    int audio_time_base_valid = 0;
-    int video_time_base_valid = 0;
+    VideoState *is = ffp->is;
+    IJKLoadControlStartReason reason;
+    int64_t cached_duration_ms = ffp_buffered_media_duration_ms(ffp);
+    int64_t target_duration_ms;
     int64_t buf_time_position = -1;
-
-    if(is->audio_st)
-        audio_time_base_valid = is->audio_st->time_base.den > 0 && is->audio_st->time_base.num > 0;
-    if(is->video_st)
-        video_time_base_valid = is->video_st->time_base.den > 0 && is->video_st->time_base.num > 0;
-
-    if (hwm_in_ms > 0) {
-        int     cached_duration_in_ms = -1;
-        int64_t audio_cached_duration = -1;
-        int64_t video_cached_duration = -1;
-
-        if (is->audio_st && audio_time_base_valid) {
-            audio_cached_duration = ffp->stat.audio_cache.duration;
-#ifdef FFP_SHOW_DEMUX_CACHE
-            int audio_cached_percent = (int)av_rescale(audio_cached_duration, 1005, hwm_in_ms * 10);
-            av_log(ffp, AV_LOG_DEBUG, "audio cache=%%%d milli:(%d/%d) bytes:(%d/%d) packet:(%d/%d)\n", audio_cached_percent,
-                  (int)audio_cached_duration, hwm_in_ms,
-                  is->audioq.size, hwm_in_bytes,
-                  is->audioq.nb_packets, MIN_FRAMES);
-#endif
-        }
-
-        if (is->video_st && video_time_base_valid) {
-            video_cached_duration = ffp->stat.video_cache.duration;
-#ifdef FFP_SHOW_DEMUX_CACHE
-            int video_cached_percent = (int)av_rescale(video_cached_duration, 1005, hwm_in_ms * 10);
-            av_log(ffp, AV_LOG_DEBUG, "video cache=%%%d milli:(%d/%d) bytes:(%d/%d) packet:(%d/%d)\n", video_cached_percent,
-                  (int)video_cached_duration, hwm_in_ms,
-                  is->videoq.size, hwm_in_bytes,
-                  is->videoq.nb_packets, MIN_FRAMES);
-#endif
-        }
-
-        if (video_cached_duration > 0 && audio_cached_duration > 0) {
-            cached_duration_in_ms = (int)IJKMIN(video_cached_duration, audio_cached_duration);
-        } else if (video_cached_duration > 0) {
-            cached_duration_in_ms = (int)video_cached_duration;
-        } else if (audio_cached_duration > 0) {
-            cached_duration_in_ms = (int)audio_cached_duration;
-        }
-
-        if (cached_duration_in_ms >= 0) {
-            buf_time_position = ffp_get_current_position_l(ffp) + cached_duration_in_ms;
-            ffp->playable_duration_ms = buf_time_position;
-
-            buf_time_percent = (int)av_rescale(cached_duration_in_ms, 1005, hwm_in_ms * 10);
-#ifdef FFP_SHOW_DEMUX_CACHE
-            av_log(ffp, AV_LOG_DEBUG, "time cache=%%%d (%d/%d)\n", buf_time_percent, cached_duration_in_ms, hwm_in_ms);
-#endif
-#ifdef FFP_NOTIFY_BUF_TIME
-            ffp_notify_msg3(ffp, FFP_MSG_BUFFERING_TIME_UPDATE, cached_duration_in_ms, hwm_in_ms);
-#endif
-        }
-    }
-
     int cached_size = is->audioq.size + is->videoq.size;
-    if (hwm_in_bytes > 0) {
-        buf_size_percent = (int)av_rescale(cached_size, 1005, hwm_in_bytes * 10);
-#ifdef FFP_SHOW_DEMUX_CACHE
-        av_log(ffp, AV_LOG_DEBUG, "size cache=%%%d (%d/%d)\n", buf_size_percent, cached_size, hwm_in_bytes);
-#endif
-#ifdef FFP_NOTIFY_BUF_BYTES
-        ffp_notify_msg3(ffp, FFP_MSG_BUFFERING_BYTES_UPDATE, cached_size, hwm_in_bytes);
-#endif
-    }
+    int buf_percent;
+    int start_playback;
 
-    int buf_percent = -1;
-    if (buf_time_percent >= 0) {
-        // alwas depend on cache duration if valid
-        if (buf_time_percent >= 100)
-            need_start_buffering = 1;
-        buf_percent = buf_time_percent;
+    reason = is->seek_buffering ||
+                     (is->video_st && !ffp->first_video_frame_rendered) ||
+                     (is->audio_st && !ffp->first_audio_frame_rendered)
+                 ? IJK_LOAD_CONTROL_START_INITIAL_OR_SEEK
+                 : IJK_LOAD_CONTROL_START_AFTER_REBUFFER;
+    target_duration_ms = ijk_load_control_start_buffer_duration_ms(
+        &ffp->load_control, reason, ffp_playback_rate(ffp));
+    start_playback = ijk_load_control_should_start_playback(
+        &ffp->load_control,
+        cached_duration_ms,
+        cached_size,
+        reason,
+        ffp_playback_rate(ffp),
+        is->eof);
+
+    if (cached_duration_ms >= 0) {
+        buf_time_position =
+            ffp_get_current_position_l(ffp) + cached_duration_ms;
+        ffp->playable_duration_ms = buf_time_position;
+        buf_percent = target_duration_ms > 0
+                          ? (int)av_rescale(
+                                cached_duration_ms, 100, target_duration_ms)
+                          : 100;
+#ifdef FFP_NOTIFY_BUF_TIME
+        ffp_notify_msg3(
+            ffp,
+            FFP_MSG_BUFFERING_TIME_UPDATE,
+            (int)cached_duration_ms,
+            (int)target_duration_ms);
+#endif
     } else {
-        if (buf_size_percent >= 100)
-            need_start_buffering = 1;
-        buf_percent = buf_size_percent;
+        int fallback_bytes =
+            ffp->load_control.config.fallback_buffer_bytes;
+        buf_percent = fallback_bytes > 0
+                          ? (int)av_rescale(cached_size, 100, fallback_bytes)
+                          : 100;
     }
 
-    if (buf_time_percent >= 0 && buf_size_percent >= 0) {
-        buf_percent = FFMIN(buf_time_percent, buf_size_percent);
-    }
-    if (buf_percent) {
-#ifdef FFP_SHOW_BUF_POS
-        av_log(ffp, AV_LOG_DEBUG, "buf pos=%"PRId64", %%%d\n", buf_time_position, buf_percent);
+    buf_percent = av_clip(buf_percent, 0, 100);
+#ifdef FFP_NOTIFY_BUF_BYTES
+    ffp_notify_msg3(
+        ffp,
+        FFP_MSG_BUFFERING_BYTES_UPDATE,
+        cached_size,
+        ffp->load_control.config.fallback_buffer_bytes);
 #endif
-        ffp_notify_msg3(ffp, FFP_MSG_BUFFERING_UPDATE, (int)buf_time_position, buf_percent);
-    }
+#ifdef FFP_SHOW_BUF_POS
+    av_log(ffp,
+           AV_LOG_DEBUG,
+           "buf pos=%" PRId64 ", %%%d\n",
+           buf_time_position,
+           buf_percent);
+#endif
+    ffp_notify_msg3(
+        ffp, FFP_MSG_BUFFERING_UPDATE, (int)buf_time_position, buf_percent);
 
-    if (need_start_buffering) {
-        if (hwm_in_ms < ffp->dcc.next_high_water_mark_in_ms) {
-            hwm_in_ms = ffp->dcc.next_high_water_mark_in_ms;
-        } else {
-            hwm_in_ms *= 2;
-        }
-
-        if (hwm_in_ms > ffp->dcc.last_high_water_mark_in_ms)
-            hwm_in_ms = ffp->dcc.last_high_water_mark_in_ms;
-
-        ffp->dcc.current_high_water_mark_in_ms = hwm_in_ms;
-
-        if (is->buffer_indicator_queue && is->buffer_indicator_queue->nb_packets > 0) {
-            if (   (is->audioq.nb_packets >= MIN_MIN_FRAMES || is->audio_stream < 0 || is->audioq.abort_request)
-                && (is->videoq.nb_packets >= MIN_MIN_FRAMES || is->video_stream < 0 || is->videoq.abort_request)) {
-                ffp_toggle_buffering(ffp, 0);
-            }
-        }
+    if (start_playback && is->buffer_indicator_queue &&
+        is->buffer_indicator_queue->nb_packets > 0 &&
+        (is->audioq.nb_packets >= 2 || is->audio_stream < 0 ||
+         is->audioq.abort_request) &&
+        (is->videoq.nb_packets >= 2 || is->video_stream < 0 ||
+         is->videoq.abort_request)) {
+        ffp_toggle_buffering(ffp, 0);
     }
 }
 

@@ -64,34 +64,20 @@
 #include "ff_ffinc.h"
 #include "ff_ffmsg_queue.h"
 #include "ff_ffpipenode.h"
+#include "ijk_load_control.h"
 #include "ijk_video_telemetry.h"
 #include "ijkmeta.h"
-
-#define DEFAULT_HIGH_WATER_MARK_IN_BYTES        (256 * 1024)
-
-/*
- * START: buffering after prepared/seeked
- * NEXT:  buffering for the second time after START
- * MAX:   ...
- */
-#define DEFAULT_FIRST_HIGH_WATER_MARK_IN_MS     (100)
-#define DEFAULT_NEXT_HIGH_WATER_MARK_IN_MS      (1 * 1000)
-#define DEFAULT_LAST_HIGH_WATER_MARK_IN_MS      (5 * 1000)
 
 #define BUFFERING_CHECK_PER_BYTES               (512)
 #define BUFFERING_CHECK_PER_MILLISECONDS        (500)
 #define FAST_BUFFERING_CHECK_PER_MILLISECONDS   (50)
 #define MAX_RETRY_CONVERT_IMAGE                 (3)
 
-#define MAX_QUEUE_SIZE (15 * 1024 * 1024)
-#define MAX_ACCURATE_SEEK_TIMEOUT (5000)
 #ifdef FFP_MERGE
+#define MAX_QUEUE_SIZE (15 * 1024 * 1024)
 #define MIN_FRAMES 25
 #endif
-#define DEFAULT_MIN_FRAMES  50000
-#define MIN_MIN_FRAMES      2
-#define MAX_MIN_FRAMES      50000
-#define MIN_FRAMES (ffp->dcc.min_frames)
+#define MAX_ACCURATE_SEEK_TIMEOUT (5000)
 #define EXTERNAL_CLOCK_MIN_FRAMES 2
 #define EXTERNAL_CLOCK_MAX_FRAMES 10
 
@@ -529,30 +515,6 @@ inline static void ffp_reset_statistic(FFStatistic *dcc)
     SDL_SpeedSampler2Reset(&dcc->tcp_read_sampler, FFP_TCP_READ_SAMPLE_RANGE);
 }
 
-typedef struct FFDemuxCacheControl
-{
-    int min_frames;
-    int max_buffer_size;
-    int high_water_mark_in_bytes;
-
-    int first_high_water_mark_in_ms;
-    int next_high_water_mark_in_ms;
-    int last_high_water_mark_in_ms;
-    int current_high_water_mark_in_ms;
-} FFDemuxCacheControl;
-
-inline static void ffp_reset_demux_cache_control(FFDemuxCacheControl *dcc)
-{
-    dcc->min_frames                = DEFAULT_MIN_FRAMES;
-    dcc->max_buffer_size           = MAX_QUEUE_SIZE;
-    dcc->high_water_mark_in_bytes  = DEFAULT_HIGH_WATER_MARK_IN_BYTES;
-
-    dcc->first_high_water_mark_in_ms    = DEFAULT_FIRST_HIGH_WATER_MARK_IN_MS;
-    dcc->next_high_water_mark_in_ms     = DEFAULT_NEXT_HIGH_WATER_MARK_IN_MS;
-    dcc->last_high_water_mark_in_ms     = DEFAULT_LAST_HIGH_WATER_MARK_IN_MS;
-    dcc->current_high_water_mark_in_ms  = DEFAULT_FIRST_HIGH_WATER_MARK_IN_MS;
-}
-
 /* ffplayer */
 struct IjkMediaMeta;
 struct IJKFF_Pipeline;
@@ -605,7 +567,7 @@ typedef struct FFPlayer {
 #endif
     int loop;
     int framedrop;
-    int64_t seek_at_start;
+    int64_t initial_position_ms;
     int subtitle;
     int infinite_buffer;
     enum ShowMode show_mode;
@@ -730,7 +692,7 @@ typedef struct FFPlayer {
     void               *inject_opaque;
     void               *ijkio_inject_opaque;
     FFStatistic         stat;
-    FFDemuxCacheControl dcc;
+    IJKLoadControl load_control;
 
     AVApplicationContext *app_ctx;
     IjkIOManagerContext *ijkio_manager_ctx;
@@ -782,7 +744,7 @@ inline static void ffp_reset_internal(FFPlayer *ffp)
     ffp->autoexit               = 0;
     ffp->loop                   = 1;
     ffp->framedrop              = 0; // option
-    ffp->seek_at_start          = 0;
+    ffp->initial_position_ms    = 0;
     ffp->infinite_buffer        = -1;
     ffp->show_mode              = SHOW_MODE_NONE;
     av_freep(&ffp->audio_codec_name);
@@ -899,7 +861,7 @@ inline static void ffp_reset_internal(FFPlayer *ffp)
     ffp->inject_opaque = NULL;
     ffp->ijkio_inject_opaque = NULL;
     ffp_reset_statistic(&ffp->stat);
-    ffp_reset_demux_cache_control(&ffp->dcc);
+    ijk_load_control_init(&ffp->load_control);
 }
 
 inline static void ffp_notify_msg1(FFPlayer *ffp, int what) {
