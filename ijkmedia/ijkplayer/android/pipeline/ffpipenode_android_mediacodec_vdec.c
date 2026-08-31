@@ -307,6 +307,12 @@ static void save_decode_profile(IJKFF_Pipenode_Opaque *opaque)
 
     ijk_amc_decode_governor_get_profile(
         &opaque->decode_governor, &profile);
+    if (!(profile.sustained_rate >= 1.0) ||
+        profile.sustained_observations == 0) {
+        atomic_store_explicit(
+            &opaque->decode_profile_dirty, false, memory_order_release);
+        return;
+    }
     ret = ijk_amc_decode_profile_save(
         ffp->mediacodec_capability_dir,
         opaque->decode_profile_key,
@@ -2386,14 +2392,25 @@ static int handle_decoded_frame(
             ijk_amc_decode_governor_reset_estimator(
                 &opaque->decode_governor);
         } else if (isfinite(pts)) {
+            double master_clock = ffp_get_master_clock(is);
+            bool measurement_allowed =
+                ffp->first_video_frame_rendered &&
+                (!is->audio_st || ffp->first_audio_frame_rendered) &&
+                !is->seek_req &&
+                !is->video_accurate_seek_req &&
+                !is->audio_accurate_seek_req &&
+                !is->buffering_on &&
+                !opaque->waiting_for_keyframe &&
+                isfinite(master_clock);
             bool queue_pressured =
                 ffp_is_video_picture_queue_pressured(ffp);
             IJKAMCOutputAction action =
                 ijk_amc_decode_governor_on_output(
                     &opaque->decode_governor,
                     pts,
-                    ffp_get_master_clock(is),
+                    master_clock,
                     output_now_us,
+                    measurement_allowed,
                     queue_pressured,
                     &ffp->video_presentation_telemetry);
 

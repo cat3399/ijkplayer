@@ -3415,6 +3415,7 @@ static int read_thread(void *arg)
     int64_t io_tick_counter = 0;
     int init_ijkmeta = 0;
     int initial_position_requested = 0;
+    int initial_position_demuxer_handled = 0;
     int initial_position_handled = 0;
 
     if (!wait_mutex) {
@@ -3475,7 +3476,7 @@ static int read_thread(void *arg)
         av_dict_set(&ffp->format_opts, "scan_all_pmts", NULL, AV_DICT_MATCH_CASE);
 
     if (initial_position_requested) {
-        initial_position_handled =
+        initial_position_demuxer_handled =
             !av_dict_get(ffp->format_opts, "initial_position", NULL,
                          AV_DICT_MATCH_CASE);
         av_dict_set(&ffp->format_opts, "initial_position", NULL,
@@ -3533,6 +3534,7 @@ static int read_thread(void *arg)
             goto fail;
         }
     }
+    initial_position_handled = initial_position_demuxer_handled;
     if (ic->pb)
         ic->pb->eof_reached = 0; // FIXME hack, ffplay maybe should not use avio_feof() to test for the end
 
@@ -3677,7 +3679,8 @@ static int read_thread(void *arg)
     if (initial_position_handled) {
         int64_t timestamp = ffp->start_time;
 
-        if (ic->start_time != AV_NOPTS_VALUE)
+        if (!initial_position_demuxer_handled &&
+            ic->start_time != AV_NOPTS_VALUE)
             timestamp += ic->start_time;
         arm_accurate_seek(ffp, timestamp);
     }

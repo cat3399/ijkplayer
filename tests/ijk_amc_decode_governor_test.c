@@ -210,6 +210,7 @@ static IJKAMCOutputAction emit_window(
             *pts,
             *pts,
             *now_us,
+            true,
             false,
             telemetry);
         if (action.assessment != IJK_AMC_CAPACITY_NONE)
@@ -217,6 +218,105 @@ static IJKAMCOutputAction emit_window(
     }
     assert(!"capacity window did not complete");
     return action;
+}
+
+static void test_unmeasurable_phase_is_not_capacity(void)
+{
+    IJKAMCDecodeGovernor governor;
+    IJKAMCDecodeProfile profile;
+    IJKVideoPresentationTelemetry telemetry;
+    IJKAMCOutputAction action = {0};
+    int64_t now_us = 1000000;
+    double pts = 55.0;
+    unsigned int index;
+
+    ijk_video_telemetry_init(&telemetry);
+    ijk_amc_decode_governor_init(&governor, 60.0, 1.0, NULL);
+
+    /* Accurate seek can drain the decoder far above real-time while no frame
+     * is eligible for presentation.  It is watchdog activity, not a capacity
+     * sample. */
+    for (index = 0; index < 700; ++index) {
+        now_us += 9524;
+        pts += 1.0 / 105.0;
+        action = ijk_amc_decode_governor_on_output(
+            &governor,
+            pts,
+            pts,
+            now_us,
+            false,
+            false,
+            &telemetry);
+        assert(action.assessment == IJK_AMC_CAPACITY_NONE);
+        assert(!action.drop);
+        assert(!action.target_changed);
+        assert(!action.profile_changed);
+    }
+
+    assert(fabs(
+        ijk_amc_decode_governor_get_target_rate(&governor) - 60.0) <
+        0.01);
+    ijk_amc_decode_governor_get_profile(&governor, &profile);
+    assert(profile.sustained_rate == 0.0);
+    assert(profile.failed_rate == 0.0);
+    assert(profile.sustained_observations == 0);
+    assert(profile.failure_observations == 0);
+
+    action = emit_window(
+        &governor, &telemetry, &now_us, &pts, 60.0, 1, 1.0);
+    assert(action.assessment == IJK_AMC_CAPACITY_WARMUP);
+}
+
+static void test_failure_is_assigned_to_actual_workload(void)
+{
+    IJKAMCDecodeProfile cached = {
+        .sustained_rate = 60.0,
+        .fallback_rate = 54.0,
+        .sustained_observations = 8,
+    };
+    IJKAMCDecodeProfile current;
+    IJKAMCDecodeGovernor governor;
+    IJKVideoPresentationTelemetry telemetry;
+    IJKAMCOutputAction action;
+    int64_t now_us = 1000000;
+    double pts = 0.0;
+
+    ijk_video_telemetry_init(&telemetry);
+    ijk_amc_decode_governor_init(
+        &governor, 60.0, 2.0, &cached);
+    assert(fabs(
+        ijk_amc_decode_governor_get_target_rate(&governor) - 60.0) <
+        0.01);
+
+    action = emit_window(
+        &governor, &telemetry, &now_us, &pts, 60.0, 1, 2.0);
+    assert(action.assessment == IJK_AMC_CAPACITY_WARMUP);
+
+    /* Dependency-preserving admission can make a nominal 60 fps target feed
+     * roughly 75 access units per second.  A failure there establishes a
+     * 75 fps ceiling; it must not erase the already proven 60 fps bound. */
+    atomic_fetch_add_explicit(
+        &governor.admitted_inputs, 150, memory_order_relaxed);
+    action = emit_window(
+        &governor, &telemetry, &now_us, &pts, 40.0, 1, 2.0);
+    assert(action.assessment == IJK_AMC_CAPACITY_OVERLOAD);
+    assert(!action.target_changed);
+
+    atomic_fetch_add_explicit(
+        &governor.admitted_inputs, 150, memory_order_relaxed);
+    action = emit_window(
+        &governor, &telemetry, &now_us, &pts, 40.0, 1, 2.0);
+    assert(action.assessment == IJK_AMC_CAPACITY_OVERLOAD);
+    assert(!action.target_changed);
+    assert(action.profile_changed);
+    assert(fabs(
+        ijk_amc_decode_governor_get_target_rate(&governor) - 60.0) <
+        0.01);
+
+    ijk_amc_decode_governor_get_profile(&governor, &current);
+    assert(fabs(current.sustained_rate - 60.0) < 0.01);
+    assert(current.failed_rate > 70.0);
+    assert(current.failed_rate > current.sustained_rate);
 }
 
 static void test_probe_requires_three_cadence_stable_windows(void)
@@ -439,13 +539,13 @@ static void test_output_pacing_has_nonzero_pressure_threshold(void)
     ijk_video_telemetry_init(&telemetry);
     ijk_amc_decode_governor_init(&governor, 30.0, 2.0, NULL);
     action = ijk_amc_decode_governor_on_output(
-        &governor, 0.000, 0.000, 1000000, true, &telemetry);
+        &governor, 0.000, 0.000, 1000000, true, true, &telemetry);
     assert(!action.drop);
     action = ijk_amc_decode_governor_on_output(
-        &governor, 0.066, 0.106, 1033333, true, &telemetry);
+        &governor, 0.066, 0.106, 1033333, true, true, &telemetry);
     assert(!action.drop); /* 20ms wall lateness */
     action = ijk_amc_decode_governor_on_output(
-        &governor, 0.133, 0.213, 1066666, true, &telemetry);
+        &governor, 0.133, 0.213, 1066666, true, true, &telemetry);
     assert(action.drop); /* 40ms wall lateness */
 }
 
@@ -459,8 +559,14 @@ static void test_profile_round_trip(const char *directory)
         .sustained_observations = 7,
         .failure_observations = 2,
     };
+    IJKAMCDecodeProfile failure_only = {
+        .failed_rate = 30.0,
+        .failure_observations = 4,
+    };
     IJKAMCDecodeProfile loaded = {0};
 
+    assert(ijk_amc_decode_profile_save(
+               directory, "failure-only", &failure_only) < 0);
     assert(ijk_amc_decode_profile_save(directory, key, &saved) == 0);
     assert(ijk_amc_decode_profile_load(directory, key, &loaded) == 1);
     assert(fabs(loaded.sustained_rate - saved.sustained_rate) < 0.001);
@@ -477,6 +583,8 @@ int main(int argc, char **argv)
     test_presentation_telemetry();
     test_presentation_telemetry_concurrency();
     test_cold_start_uniform_admission();
+    test_unmeasurable_phase_is_not_capacity();
+    test_failure_is_assigned_to_actual_workload();
     test_probe_requires_three_cadence_stable_windows();
     test_timeline_progress_does_not_hide_bad_cadence();
     test_neutral_window_breaks_overload_sequence();

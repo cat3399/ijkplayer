@@ -3,9 +3,10 @@
 /*
  * Copyright (c) 2026 The ijkplayer contributors
  *
- * Versioned, per-decoder capability storage.  Version two deliberately does
- * not consume the earlier one-window profiles: a sustained rate is now only
- * persisted after multiple cadence-stable presentation windows.
+ * Versioned, per-decoder capability storage.  Version three deliberately does
+ * not consume profiles that may have learned from startup or seek traffic.
+ * Every persisted profile is anchored by a cadence-stable sustained rate;
+ * failure-only observations are never considered device capability.
  */
 
 #include "ijk_amc_decode_profile.h"
@@ -20,8 +21,8 @@
 #include <string.h>
 #include <unistd.h>
 
-#define IJK_AMC_PROFILE_MAGIC "IJKAMC2"
-#define IJK_AMC_PROFILE_SUFFIX ".v2"
+#define IJK_AMC_PROFILE_MAGIC "IJKAMC3"
+#define IJK_AMC_PROFILE_SUFFIX ".v3"
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
@@ -78,22 +79,24 @@ static bool profile_is_valid(const IJKAMCDecodeProfile *profile)
         !optional_rate_is_valid(profile->failed_rate)) {
         return false;
     }
-    if (profile->fallback_rate > 0.0 &&
-        (!(profile->sustained_rate > 0.0) ||
-         profile->fallback_rate > profile->sustained_rate)) {
-        return false;
-    }
-    if (profile->failed_rate > 0.0 &&
-        profile->sustained_rate > 0.0 &&
-        profile->failed_rate <= profile->sustained_rate) {
-        return false;
-    }
-    if (profile->sustained_rate > 0.0 &&
+    if (profile->sustained_rate < 1.0 ||
         profile->sustained_observations == 0) {
         return false;
     }
-    return profile->sustained_observations > 0 ||
-           profile->failure_observations > 0;
+    if (profile->fallback_rate > 0.0 &&
+        profile->fallback_rate > profile->sustained_rate) {
+        return false;
+    }
+    if (profile->failed_rate > 0.0 &&
+        (profile->failed_rate <= profile->sustained_rate ||
+         profile->failure_observations == 0)) {
+        return false;
+    }
+    if (profile->failed_rate == 0.0 &&
+        profile->failure_observations != 0) {
+        return false;
+    }
+    return true;
 }
 
 int ijk_amc_decode_profile_load(

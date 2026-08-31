@@ -93,6 +93,7 @@ typedef struct IJKAMCDecodeGovernor {
     double window_last_lateness;
     double window_max_lateness;
     unsigned int window_outputs;
+    unsigned int window_admitted_inputs;
     unsigned int warmup_windows;
     unsigned int stable_windows;
     unsigned int overload_windows;
@@ -100,6 +101,7 @@ typedef struct IJKAMCDecodeGovernor {
     unsigned int cooldown_windows;
     unsigned int observed_reset_sequence;
     uint64_t total_outputs;
+    bool measurement_suspended;
     bool target_validated;
     IJKVideoPresentationSnapshot presentation_baseline;
 } IJKAMCDecodeGovernor;
@@ -146,6 +148,7 @@ IJKAMCOutputAction ijk_amc_decode_governor_on_output(
     double output_pts,
     double master_clock,
     int64_t now_us,
+    bool measurement_allowed,
     bool queue_pressured,
     const IJKVideoPresentationTelemetry *presentation_telemetry);
 

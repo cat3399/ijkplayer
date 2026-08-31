@@ -142,6 +142,8 @@ static void reset_window(
     governor->window_last_lateness = NAN;
     governor->window_max_lateness = 0.0;
     governor->window_outputs = 0;
+    governor->window_admitted_inputs = atomic_load_explicit(
+        &governor->admitted_inputs, memory_order_relaxed);
     ijk_video_telemetry_snapshot(
         presentation_telemetry, &governor->presentation_baseline);
 }
@@ -169,7 +171,6 @@ void ijk_amc_decode_governor_init(
 {
     double initial_rate;
     double required;
-    double step;
 
     if (!governor)
         return;
@@ -201,26 +202,25 @@ void ijk_amc_decode_governor_init(
     atomic_init(&governor->last_output_us, 0);
     atomic_init(&governor->inputs_since_output, 0);
 
-    if (profile) {
-        if (isfinite(profile->sustained_rate) &&
-            profile->sustained_rate >= governor->minimum_rate) {
-            governor->sustained_rate = profile->sustained_rate;
-        }
+    if (profile &&
+        isfinite(profile->sustained_rate) &&
+        profile->sustained_rate >= governor->minimum_rate &&
+        profile->sustained_observations > 0) {
+        governor->sustained_rate = profile->sustained_rate;
+        governor->sustained_observations =
+            profile->sustained_observations;
         if (isfinite(profile->fallback_rate) &&
             profile->fallback_rate >= governor->minimum_rate &&
             profile->fallback_rate <= governor->sustained_rate) {
             governor->fallback_rate = profile->fallback_rate;
         }
         if (isfinite(profile->failed_rate) &&
-            profile->failed_rate >= governor->minimum_rate &&
-            (!(governor->sustained_rate > 0.0) ||
-             profile->failed_rate > governor->sustained_rate)) {
+            profile->failed_rate > governor->sustained_rate &&
+            profile->failure_observations > 0) {
             governor->failed_rate = profile->failed_rate;
+            governor->failure_observations =
+                profile->failure_observations;
         }
-        governor->sustained_observations =
-            profile->sustained_observations;
-        governor->failure_observations =
-            profile->failure_observations;
     }
     publish_profile(governor);
 
@@ -228,13 +228,6 @@ void ijk_amc_decode_governor_init(
     initial_rate = governor->sustained_rate > 0.0
                        ? fmin(required, governor->sustained_rate)
                        : fmin(required, governor->source_rate);
-    step = probe_step(governor);
-    if (governor->failed_rate > 0.0 &&
-        initial_rate >= governor->failed_rate) {
-        initial_rate = fmax(
-            governor->minimum_rate,
-            governor->failed_rate - step);
-    }
     set_target_rate(governor, initial_rate);
     governor->last_input_target_milli = atomic_load_explicit(
         &governor->target_rate_milli, memory_order_relaxed);
@@ -242,6 +235,7 @@ void ijk_amc_decode_governor_init(
         double ratio = initial_rate / required;
         governor->admission_phase = 1.0 - clamp_double(ratio, 0.0, 1.0);
     }
+    governor->measurement_suspended = true;
     reset_window(governor, 0, NULL);
 }
 
@@ -286,7 +280,6 @@ void ijk_amc_decode_governor_set_playback_rate(
     double required;
     double target;
     double sustained;
-    double failed;
 
     if (!governor || !(requested_playback_rate > 0.0) ||
         !isfinite(requested_playback_rate)) {
@@ -301,17 +294,9 @@ void ijk_amc_decode_governor_set_playback_rate(
     sustained = milli_to_rate(atomic_load_explicit(
         &governor->profile_sustained_rate_milli,
         memory_order_acquire));
-    failed = milli_to_rate(atomic_load_explicit(
-        &governor->profile_failed_rate_milli,
-        memory_order_acquire));
     target = sustained > 0.0
                  ? fmin(required, sustained)
                  : fmin(required, governor->source_rate);
-    if (failed > 0.0 && target >= failed) {
-        target = fmax(
-            governor->minimum_rate,
-            failed - probe_step(governor));
-    }
     set_target_rate(governor, target);
     ijk_amc_decode_governor_reset_estimator(governor);
 }
@@ -549,53 +534,80 @@ static void apply_capacity_failure(
     IJKAMCDecodeGovernor *governor,
     double target,
     double required,
+    double tested_rate,
     IJKAMCOutputAction *action)
 {
-    double rollback;
+    double rollback = target;
+    double workload_margin =
+        fmax(1.0, governor->source_rate * 0.02);
+    bool evidence_changed = false;
+    bool target_at_proven_limit;
+    bool workload_exceeds_target;
 
-    if (!(governor->failed_rate > 0.0) ||
-        target < governor->failed_rate) {
-        governor->failed_rate = target;
-    }
-    governor->failure_observations++;
+    if (!isfinite(tested_rate) || tested_rate < target)
+        tested_rate = target;
+    target_at_proven_limit =
+        governor->sustained_rate > 0.0 &&
+        target >= governor->sustained_rate - 0.001 &&
+        target <= governor->sustained_rate + 0.001;
+    workload_exceeds_target =
+        tested_rate > target + workload_margin;
 
     if (governor->sustained_rate > 0.0 &&
         target > governor->sustained_rate + 0.001) {
+        /* A probe above the proven bound failed. */
         rollback = fmin(required, governor->sustained_rate);
-    } else {
-        if (governor->sustained_rate > 0.0 &&
-            target >= governor->sustained_rate - 0.001) {
-            governor->sustained_rate =
-                governor->fallback_rate >= governor->minimum_rate
-                    ? governor->fallback_rate
-                    : 0.0;
-            governor->fallback_rate = 0.0;
-        }
+    } else if (target_at_proven_limit && !workload_exceeds_target) {
+        /* Only demote a proven bound when that bound itself was tested.  If
+         * codec dependencies forced substantially more input than requested,
+         * the failure belongs to that actual workload, not to the target. */
+        governor->sustained_rate =
+            governor->fallback_rate >= governor->minimum_rate
+                ? governor->fallback_rate
+                : 0.0;
+        governor->fallback_rate = 0.0;
+        governor->sustained_observations =
+            governor->sustained_rate > 0.0 ? 1U : 0U;
+        evidence_changed = true;
         rollback = governor->sustained_rate > 0.0
                        ? fmin(required, governor->sustained_rate)
                        : fmax(
                              governor->minimum_rate,
                              target - probe_step(governor));
-    }
-    if (rollback >= target - 0.001) {
+    } else if (!(governor->sustained_rate > 0.0)) {
+        /* No bound has been proven yet.  Retreat locally and validate the
+         * lower candidate before anything becomes persistent capability. */
         rollback = fmax(
             governor->minimum_rate,
             target - probe_step(governor));
     }
-    if (governor->failed_rate > 0.0 &&
-        governor->sustained_rate >= governor->failed_rate) {
-        governor->sustained_rate = 0.0;
-        governor->fallback_rate = 0.0;
+
+    if (tested_rate > governor->sustained_rate + 0.001 &&
+        (!(governor->failed_rate > 0.0) ||
+         tested_rate < governor->failed_rate - 0.001)) {
+        governor->failed_rate = tested_rate;
+        evidence_changed = true;
+    }
+    if (evidence_changed) {
+        governor->failure_observations++;
+        publish_profile(governor);
+        if (governor->sustained_rate > 0.0 &&
+            governor->sustained_observations > 0 &&
+            (!(governor->failed_rate > 0.0) ||
+             governor->failed_rate > governor->sustained_rate)) {
+            action->profile_changed = true;
+        }
     }
 
-    publish_profile(governor);
-    action->profile_changed = true;
     if (rollback < target - 0.001) {
         set_target_rate(governor, rollback);
         action->target_changed = true;
-        action->target_rate = rollback;
+        action->target_rate =
+            ijk_amc_decode_governor_get_target_rate(governor);
     }
-    governor->target_validated = false;
+    governor->target_validated =
+        governor->sustained_rate > 0.0 &&
+        action->target_rate <= governor->sustained_rate + 0.001;
     governor->stable_windows = 0;
     governor->overload_windows = 0;
     governor->neutral_windows = 0;
@@ -607,6 +619,7 @@ IJKAMCOutputAction ijk_amc_decode_governor_on_output(
     double output_pts,
     double master_clock,
     int64_t now_us,
+    bool measurement_allowed,
     bool queue_pressured,
     const IJKVideoPresentationTelemetry *presentation_telemetry)
 {
@@ -617,6 +630,7 @@ IJKAMCOutputAction ijk_amc_decode_governor_on_output(
     double required;
     double wall_lateness = 0.0;
     double display_lateness = 0.0;
+    double admitted_rate;
     double window_seconds;
     double media_rate = 0.0;
     double decoder_rate;
@@ -638,8 +652,8 @@ IJKAMCOutputAction ijk_amc_decode_governor_on_output(
     if (!governor || now_us <= 0)
         return action;
     ijk_amc_decode_governor_on_decoder_output(governor, now_us);
-    if (!isfinite(output_pts))
-        return action;
+    target = ijk_amc_decode_governor_get_target_rate(governor);
+    action.target_rate = target;
 
     {
         unsigned int reset_sequence = atomic_load_explicit(
@@ -649,6 +663,21 @@ IJKAMCOutputAction ijk_amc_decode_governor_on_output(
             reset_estimator_state(
                 governor, now_us, presentation_telemetry);
         }
+    }
+
+    if (!measurement_allowed) {
+        if (!governor->measurement_suspended) {
+            governor->measurement_suspended = true;
+            reset_estimator_state(
+                governor, now_us, presentation_telemetry);
+        }
+        return action;
+    }
+    if (!isfinite(output_pts))
+        return action;
+    if (governor->measurement_suspended) {
+        governor->measurement_suspended = false;
+        reset_estimator_state(governor, now_us, presentation_telemetry);
     }
 
     rate = playback_rate(governor);
@@ -668,8 +697,6 @@ IJKAMCOutputAction ijk_amc_decode_governor_on_output(
     }
     observe_output(governor, output_pts, wall_lateness, now_us);
 
-    target = ijk_amc_decode_governor_get_target_rate(governor);
-    action.target_rate = target;
     if (governor->total_outputs > 1) {
         double normal_threshold = fmax(0.050, 1.5 / target);
         double pressured_threshold = fmax(0.030, 1.0 / target);
@@ -686,6 +713,10 @@ IJKAMCOutputAction ijk_amc_decode_governor_on_output(
 
     window_seconds =
         (double)(now_us - governor->window_start_us) / 1000000.0;
+    admitted_rate = counter_delta(
+        atomic_load_explicit(
+            &governor->admitted_inputs, memory_order_relaxed),
+        governor->window_admitted_inputs) / window_seconds;
     decoder_rate = governor->window_outputs / window_seconds;
     if (governor->window_last_pts >= governor->window_first_pts) {
         media_rate =
@@ -739,6 +770,7 @@ IJKAMCOutputAction ijk_amc_decode_governor_on_output(
     action.presentation_interval_p95 = p95_interval;
     action.display_lateness = display_lateness;
     action.late_drop_ratio = late_drop_ratio;
+    required = required_rate(governor);
 
     if (governor->warmup_windows < IJK_AMC_WARMUP_WINDOWS) {
         governor->warmup_windows++;
@@ -778,7 +810,6 @@ IJKAMCOutputAction ijk_amc_decode_governor_on_output(
         lateness_growth > IJK_AMC_HARD_OVERLOAD_GROWTH_SECONDS ||
         presentation_age > 0.500;
 
-    required = required_rate(governor);
     if (stable) {
         double next_target;
 
@@ -811,7 +842,11 @@ IJKAMCOutputAction ijk_amc_decode_governor_on_output(
         if (hard_overload ||
             governor->overload_windows >= IJK_AMC_OVERLOAD_WINDOWS) {
             apply_capacity_failure(
-                governor, target, required, &action);
+                governor,
+                target,
+                required,
+                fmax(target, admitted_rate),
+                &action);
         }
     } else {
         action.assessment = IJK_AMC_CAPACITY_NEUTRAL;
@@ -824,7 +859,11 @@ IJKAMCOutputAction ijk_amc_decode_governor_on_output(
                 IJK_AMC_NEUTRAL_CANDIDATE_WINDOWS) {
             action.assessment = IJK_AMC_CAPACITY_OVERLOAD;
             apply_capacity_failure(
-                governor, target, required, &action);
+                governor,
+                target,
+                required,
+                fmax(target, admitted_rate),
+                &action);
         }
     }
 
