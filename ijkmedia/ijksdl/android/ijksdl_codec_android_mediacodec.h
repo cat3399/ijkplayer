@@ -89,6 +89,7 @@ typedef struct SDL_AMediaCodec
     SDL_AMediaFormat*       (*func_getOutputFormat)(SDL_AMediaCodec* acodec);
     sdl_amedia_status_t     (*func_releaseOutputBuffer)(SDL_AMediaCodec* acodec, size_t idx, bool render);
 
+    sdl_amedia_status_t     (*func_releaseOutputBufferAtTime)(SDL_AMediaCodec* acodec, size_t idx, int64_t render_time_ns);
     bool                    (*func_isInputBuffersValid)(SDL_AMediaCodec* acodec);
 } SDL_AMediaCodec;
 
@@ -126,6 +127,7 @@ ssize_t                 SDL_AMediaCodec_writeInputData(SDL_AMediaCodec* acodec, 
 ssize_t                 SDL_AMediaCodec_dequeueInputBuffer(SDL_AMediaCodec* acodec, int64_t timeoutUs);
 sdl_amedia_status_t     SDL_AMediaCodec_queueInputBuffer(SDL_AMediaCodec* acodec, size_t idx, off_t offset, size_t size, uint64_t time, uint32_t flags);
 
+sdl_amedia_status_t     SDL_AMediaCodec_releaseOutputBufferAtTime(SDL_AMediaCodec* acodec, size_t idx, int64_t render_time_ns);
 ssize_t                 SDL_AMediaCodec_dequeueOutputBuffer(SDL_AMediaCodec* acodec, SDL_AMediaCodecBufferInfo *info, int64_t timeoutUs);
 SDL_AMediaFormat*       SDL_AMediaCodec_getOutputFormat(SDL_AMediaCodec* acodec);
 sdl_amedia_status_t     SDL_AMediaCodec_releaseOutputBuffer(SDL_AMediaCodec* acodec, size_t idx, bool render);

@@ -27,6 +27,8 @@
 jobject J4AC_android_media_PlaybackParams__setSpeed(JNIEnv *env, jobject thiz, jfloat speed);
 jobject J4AC_android_media_PlaybackParams__setSpeed__catchAll(JNIEnv *env, jobject thiz, jfloat speed);
 jobject J4AC_android_media_PlaybackParams__setSpeed__asGlobalRef__catchAll(JNIEnv *env, jobject thiz, jfloat speed);
+jfloat J4AC_android_media_PlaybackParams__getSpeed(JNIEnv *env, jobject thiz);
+jfloat J4AC_android_media_PlaybackParams__getSpeed__catchAll(JNIEnv *env, jobject thiz);
 int J4A_loadClass__J4AC_android_media_PlaybackParams(JNIEnv *env);
 
 #define J4A_HAVE_SIMPLE__J4AC_android_media_PlaybackParams
@@ -34,6 +36,8 @@ int J4A_loadClass__J4AC_android_media_PlaybackParams(JNIEnv *env);
 #define J4AC_PlaybackParams__setSpeed J4AC_android_media_PlaybackParams__setSpeed
 #define J4AC_PlaybackParams__setSpeed__asGlobalRef__catchAll J4AC_android_media_PlaybackParams__setSpeed__asGlobalRef__catchAll
 #define J4AC_PlaybackParams__setSpeed__catchAll J4AC_android_media_PlaybackParams__setSpeed__catchAll
+#define J4AC_PlaybackParams__getSpeed J4AC_android_media_PlaybackParams__getSpeed
+#define J4AC_PlaybackParams__getSpeed__catchAll J4AC_android_media_PlaybackParams__getSpeed__catchAll
 #define J4A_loadClass__J4AC_PlaybackParams J4A_loadClass__J4AC_android_media_PlaybackParams
 
 #endif//J4A__android_media_PlaybackParams__H

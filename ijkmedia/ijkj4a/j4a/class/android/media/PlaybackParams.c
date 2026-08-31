@@ -25,6 +25,7 @@ typedef struct J4AC_android_media_PlaybackParams {
     jclass id;
 
     jmethodID method_setSpeed;
+    jmethodID method_getSpeed;
 } J4AC_android_media_PlaybackParams;
 static J4AC_android_media_PlaybackParams class_J4AC_android_media_PlaybackParams;
 
@@ -63,6 +64,21 @@ fail:
     return ret_object;
 }
 
+jfloat J4AC_android_media_PlaybackParams__getSpeed(JNIEnv *env, jobject thiz)
+{
+    return (*env)->CallFloatMethod(
+        env, thiz, class_J4AC_android_media_PlaybackParams.method_getSpeed);
+}
+
+jfloat J4AC_android_media_PlaybackParams__getSpeed__catchAll(JNIEnv *env, jobject thiz)
+{
+    jfloat ret_value =
+        J4AC_android_media_PlaybackParams__getSpeed(env, thiz);
+    if (J4A_ExceptionCheck__catchAll(env))
+        return 0.0f;
+    return ret_value;
+}
+
 int J4A_loadClass__J4AC_android_media_PlaybackParams(JNIEnv *env)
 {
     int         ret                   = -1;
@@ -91,6 +107,13 @@ int J4A_loadClass__J4AC_android_media_PlaybackParams(JNIEnv *env)
     sign     = "(F)Landroid/media/PlaybackParams;";
     class_J4AC_android_media_PlaybackParams.method_setSpeed = J4A_GetMethodID__catchAll(env, class_id, name, sign);
     if (class_J4AC_android_media_PlaybackParams.method_setSpeed == NULL)
+        goto fail;
+
+    name = "getSpeed";
+    sign = "()F";
+    class_J4AC_android_media_PlaybackParams.method_getSpeed =
+        J4A_GetMethodID__catchAll(env, class_id, name, sign);
+    if (class_J4AC_android_media_PlaybackParams.method_getSpeed == NULL)
         goto fail;
 
     J4A_ALOGD("J4ALoader: OK: '%s' loaded\n", "android.media.PlaybackParams");

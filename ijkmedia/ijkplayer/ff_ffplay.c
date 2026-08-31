@@ -779,6 +779,7 @@ static void frame_queue_unref_item(Frame *vp)
 {
     av_frame_unref(vp->frame);
     SDL_VoutUnrefYUVOverlay(vp->bmp);
+    vp->render_time_ns = 0;
     avsubtitle_free(&vp->sub);
 }
 
@@ -838,20 +839,35 @@ static Frame *frame_queue_peek_last(FrameQueue *f)
     return &f->queue[f->rindex];
 }
 
-static Frame *frame_queue_peek_writable(FrameQueue *f)
+static Frame *frame_queue_peek_writable_with_wait(
+    FrameQueue *f,
+    int64_t *wait_us)
 {
+    int64_t wait_started_us = 0;
+
+    if (wait_us)
+        *wait_us = 0;
     /* wait until we have space to put a new frame */
     SDL_LockMutex(f->mutex);
     while (f->size >= f->max_size &&
            !f->pktq->abort_request) {
+        if (wait_us && wait_started_us == 0)
+            wait_started_us = av_gettime_relative();
         SDL_CondWait(f->cond, f->mutex);
     }
     SDL_UnlockMutex(f->mutex);
+    if (wait_us && wait_started_us > 0)
+        *wait_us = av_gettime_relative() - wait_started_us;
 
     if (f->pktq->abort_request)
         return NULL;
 
     return &f->queue[f->windex];
+}
+
+static Frame *frame_queue_peek_writable(FrameQueue *f)
+{
+    return frame_queue_peek_writable_with_wait(f, NULL);
 }
 
 static Frame *frame_queue_peek_readable(FrameQueue *f)
@@ -1023,16 +1039,31 @@ static void video_image_display2(FFPlayer *ffp)
                 SDL_Delay(20);
             }
         }
-        int display_result =
-            SDL_VoutDisplayYUVOverlay(ffp->vout, vp->bmp);
+        int64_t render_time_ns = vp->render_time_ns;
+        int64_t presentation_wall_us;
+        int64_t release_wall_us;
+        int display_result;
+
+        vp->render_time_ns = 0;
+        display_result = render_time_ns > 0
+            ? SDL_VoutDisplayYUVOverlayAtTime(
+                  ffp->vout, vp->bmp, render_time_ns)
+            : SDL_VoutDisplayYUVOverlay(ffp->vout, vp->bmp);
+        release_wall_us = av_gettime_relative();
+        presentation_wall_us = render_time_ns > 0
+            ? render_time_ns / 1000 : release_wall_us;
         if (display_result >= 0 && !is->paused && isfinite(vp->pts)) {
             ijk_video_telemetry_record_presentation(
                 &ffp->video_presentation_telemetry,
                 vp->serial,
                 (int64_t)llround(vp->pts * 1000000.0),
-                av_gettime_relative());
+                presentation_wall_us);
         }
-        ffp->stat.vfps = SDL_SpeedSamplerAdd(&ffp->vfps_sampler, FFP_SHOW_VFPS_FFPLAY, "vfps[ffplay]");
+        ffp->stat.vfps = SDL_SpeedSamplerAddAt(
+            &ffp->vfps_sampler,
+            presentation_wall_us / 1000,
+            FFP_SHOW_VFPS_FFPLAY,
+            "vfps[ffplay]");
         if (!ffp->first_video_frame_rendered) {
             ffp->first_video_frame_rendered = 1;
             ffp_notify_msg1(ffp, FFP_MSG_VIDEO_RENDERING_START);
@@ -1278,9 +1309,8 @@ static double get_master_clock(VideoState *is)
 
 static double ffp_playback_rate(const FFPlayer *ffp)
 {
-    return ffp && isfinite(ffp->pf_playback_rate) &&
-                   ffp->pf_playback_rate > 0.0f
-               ? ffp->pf_playback_rate
+    return ffp
+               ? ijk_playback_rate_get_effective(&ffp->playback_rate)
                : 1.0;
 }
 
@@ -1289,6 +1319,83 @@ static double media_duration_to_wall_time(
 {
     return media_duration / ffp_playback_rate(ffp);
 }
+static bool ffp_commit_playback_rate(
+    FFPlayer *ffp,
+    IJKPlaybackRateRequest request,
+    float effective_rate)
+{
+    VideoState *is;
+
+    if (!ffp || !isfinite(effective_rate) || effective_rate <= 0.0f ||
+        !ijk_playback_rate_commit(
+            &ffp->playback_rate, request, effective_rate)) {
+        return false;
+    }
+
+    is = ffp->is;
+    if (is && is->play_mutex) {
+        SDL_LockMutex(is->play_mutex);
+        set_clock_speed(&is->audclk, effective_rate);
+        set_clock_speed(&is->vidclk, effective_rate);
+        set_clock_speed(&is->extclk, effective_rate);
+        SDL_UnlockMutex(is->play_mutex);
+    }
+    ffpipenode_set_playback_rate(ffp->node_vdec, effective_rate);
+    av_log(
+        ffp,
+        AV_LOG_INFO,
+        "Playback rate committed: requested=%.3f effective=%.3f epoch=%u\n",
+        request.rate,
+        effective_rate,
+        request.sequence);
+    return true;
+}
+
+static void ffp_apply_pending_playback_rate(
+    FFPlayer *ffp,
+    VideoState *is,
+    bool through_audio)
+{
+    IJKPlaybackRateRequest requested;
+    IJKPlaybackRateRequest committed;
+    float effective_rate;
+
+    if (!ffp)
+        return;
+    requested = ijk_playback_rate_requested(&ffp->playback_rate);
+    committed = ijk_playback_rate_committed(&ffp->playback_rate);
+    if (requested.sequence == committed.sequence)
+        return;
+
+    effective_rate = requested.rate;
+    if (through_audio) {
+#if defined(__ANDROID__)
+        if (ffp->soundtouch_enable) {
+            if (is && is->handle) {
+                ijk_soundtouch_reset(is->handle);
+                is->audio_buf_index = is->audio_buf_size;
+            }
+        } else
+#endif
+        {
+            effective_rate =
+                SDL_AoutSetPlaybackRate(ffp->aout, requested.rate);
+            if (!isfinite(effective_rate) || effective_rate <= 0.0f) {
+                av_log(
+                    ffp,
+                    AV_LOG_WARNING,
+                    "Playback rate actuator rejected %.3f; "
+                    "timeline remains at %.3f\n",
+                    requested.rate,
+                    committed.rate);
+                effective_rate = committed.rate;
+            }
+        }
+    }
+
+    (void)ffp_commit_playback_rate(ffp, requested, effective_rate);
+}
+
 
 static void check_external_clock_speed(FFPlayer *ffp, VideoState *is) {
    double nominal_speed = ffp_playback_rate(ffp);
@@ -1464,9 +1571,13 @@ static double vp_duration(VideoState *is, Frame *vp, Frame *nextvp) {
     }
 }
 
-static void update_video_pts(VideoState *is, double pts, int64_t pos, int serial) {
+static void update_video_pts_at(
+    VideoState *is,
+    double pts,
+    int serial,
+    double presentation_time) {
     /* update current video pts */
-    set_clock(&is->vidclk, pts, serial);
+    set_clock_at(&is->vidclk, pts, serial, presentation_time);
     sync_clock_to_slave(&is->extclk, &is->vidclk);
 }
 
@@ -1478,6 +1589,10 @@ static void video_refresh(FFPlayer *opaque, double *remaining_time)
     double time;
 
     Frame *sp, *sp2;
+    bool scheduled_release = false;
+
+    if (!is->audio_st)
+        ffp_apply_pending_playback_rate(ffp, is, false);
 
     if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)
         check_external_clock_speed(ffp, is);
@@ -1493,10 +1608,12 @@ static void video_refresh(FFPlayer *opaque, double *remaining_time)
 
     if (is->video_st) {
 retry:
+        scheduled_release = false;
         if (frame_queue_nb_remaining(&is->pictq) == 0) {
             // nothing to do, no picture to display in the queue
         } else {
-            double last_duration, duration, delay;
+            double last_duration, duration, delay, deadline;
+            int64_t now_us;
             Frame *vp, *lastvp;
 
             /* dequeue the picture */
@@ -1518,21 +1635,51 @@ retry:
             last_duration = vp_duration(is, lastvp, vp);
             delay = compute_target_delay(ffp, last_duration, is);
 
-            time= av_gettime_relative()/1000000.0;
-            if (isnan(is->frame_timer) || time < is->frame_timer)
+            now_us = av_gettime_relative();
+            time = now_us / 1000000.0;
+            if (isnan(is->frame_timer) ||
+                time + AV_SYNC_THRESHOLD_MAX < is->frame_timer)
                 is->frame_timer = time;
-            if (time < is->frame_timer + delay) {
-                *remaining_time = FFMIN(is->frame_timer + delay - time, *remaining_time);
-                goto display;
+            deadline = is->frame_timer + delay;
+            vp->render_time_ns = 0;
+            if (time < deadline) {
+                IJKVideoFrameReleaseDecision release =
+                    ijk_video_frame_release_control_plan(
+                        &is->frame_release_control,
+                        vp->serial,
+                        now_us,
+                        (int64_t)llround(deadline * 1000000.0),
+                        !ffp->display_disable &&
+                            is->show_mode == SHOW_MODE_VIDEO &&
+                            SDL_VoutSupportsDisplayAtTime(
+                                ffp->vout, vp->bmp));
+
+                if (release.action == IJK_VIDEO_FRAME_RELEASE_WAIT) {
+                    *remaining_time = FFMIN(
+                        release.wait_us / 1000000.0,
+                        *remaining_time);
+                    goto display;
+                }
+                if (release.action ==
+                    IJK_VIDEO_FRAME_RELEASE_AT_TIME) {
+                    vp->render_time_ns = release.render_time_ns;
+                    scheduled_release = true;
+                }
             }
 
-            is->frame_timer += delay;
+            is->frame_timer = deadline;
             if (delay > 0 && time - is->frame_timer > AV_SYNC_THRESHOLD_MAX)
                 is->frame_timer = time;
 
             SDL_LockMutex(is->pictq.mutex);
             if (!isnan(vp->pts))
-                update_video_pts(is, vp->pts, vp->pos, vp->serial);
+                update_video_pts_at(
+                    is,
+                    vp->pts,
+                    vp->serial,
+                    vp->render_time_ns > 0
+                        ? vp->render_time_ns / 1000000000.0
+                        : time);
             SDL_UnlockMutex(is->pictq.mutex);
 
             if (frame_queue_nb_remaining(&is->pictq) > 1) {
@@ -1586,6 +1733,11 @@ display:
         /* display picture */
         if (!ffp->display_disable && is->force_refresh && is->show_mode == SHOW_MODE_VIDEO && is->pictq.rindex_shown)
             video_display2(ffp);
+        if (scheduled_release &&
+            frame_queue_nb_remaining(&is->pictq) > 0) {
+            is->force_refresh = 0;
+            goto retry;
+        }
     }
     is->force_refresh = 0;
     if (ffp->show_status) {
@@ -1681,7 +1833,14 @@ static void alloc_picture(FFPlayer *ffp, int frame_format)
     SDL_UnlockMutex(is->pictq.mutex);
 }
 
-static int queue_picture(FFPlayer *ffp, AVFrame *src_frame, double pts, double duration, int64_t pos, int serial)
+static int queue_picture(
+    FFPlayer *ffp,
+    AVFrame *src_frame,
+    double pts,
+    double duration,
+    int64_t pos,
+    int serial,
+    int64_t *queue_wait_us)
 {
     VideoState *is = ffp->is;
     Frame *vp;
@@ -1783,7 +1942,8 @@ static int queue_picture(FFPlayer *ffp, AVFrame *src_frame, double pts, double d
            av_get_picture_type_char(src_frame->pict_type), pts);
 #endif
 
-    if (!(vp = frame_queue_peek_writable(&is->pictq)))
+    if (!(vp = frame_queue_peek_writable_with_wait(
+              &is->pictq, queue_wait_us)))
         return -1;
 
     vp->sar = src_frame->sample_aspect_ratio;
@@ -1836,6 +1996,7 @@ static int queue_picture(FFPlayer *ffp, AVFrame *src_frame, double pts, double d
         SDL_VoutUnlockYUVOverlay(vp->bmp);
 
         vp->pts = pts;
+        vp->render_time_ns = 0;
         vp->duration = duration;
         vp->pos = pos;
         vp->serial = serial;
@@ -2559,7 +2720,9 @@ static int ffplay_video_thread(void *arg)
 #endif
             duration = (frame_rate.num && frame_rate.den ? av_q2d((AVRational){frame_rate.den, frame_rate.num}) : 0);
             pts = (frame->pts == AV_NOPTS_VALUE) ? NAN : frame->pts * av_q2d(tb);
-            ret = queue_picture(ffp, frame, pts, duration, frame->pkt_pos, is->viddec.pkt_serial);
+            ret = queue_picture(
+                ffp, frame, pts, duration, frame->pkt_pos,
+                is->viddec.pkt_serial, NULL);
             av_frame_unref(frame);
 #if CONFIG_AVFILTER
         }
@@ -2904,19 +3067,7 @@ static void sdl_audio_callback(void *opaque, Uint8 *stream, int len)
 
     ffp->audio_callback_time = av_gettime_relative();
 
-    if (ffp->pf_playback_rate_changed) {
-        ffp->pf_playback_rate_changed = 0;
-#if defined(__ANDROID__)
-        if (ffp->soundtouch_enable) {
-            ijk_soundtouch_reset(is->handle);
-            is->audio_buf_index = is->audio_buf_size;
-        } else {
-            SDL_AoutSetPlaybackRate(ffp->aout, ffp->pf_playback_rate);
-        }
-#else
-        SDL_AoutSetPlaybackRate(ffp->aout, ffp->pf_playback_rate);
-#endif
-    }
+    ffp_apply_pending_playback_rate(ffp, is, true);
     if (ffp->pf_playback_volume_changed) {
         ffp->pf_playback_volume_changed = 0;
         SDL_AoutSetPlaybackVolume(ffp->aout, ffp->pf_playback_volume);
@@ -4056,6 +4207,7 @@ static VideoState *stream_open(FFPlayer *ffp, const char *filename, AVInputForma
     is = av_mallocz(sizeof(VideoState));
     if (!is)
         return NULL;
+    ijk_video_frame_release_control_init(&is->frame_release_control);
     is->filename = av_strdup(filename);
     if (!is->filename)
         goto fail;
@@ -4099,6 +4251,7 @@ static VideoState *stream_open(FFPlayer *ffp, const char *filename, AVInputForma
     init_clock(&is->vidclk, &is->videoq.serial);
     init_clock(&is->audclk, &is->audioq.serial);
     init_clock(&is->extclk, &is->extclk.serial);
+    is->frame_timer = NAN;
     is->vidclk.speed = ffp_playback_rate(ffp);
     is->audclk.speed = ffp_playback_rate(ffp);
     is->extclk.speed = ffp_playback_rate(ffp);
@@ -4176,6 +4329,7 @@ static int video_refresh_thread(void *arg)
     FFPlayer *ffp = arg;
     VideoState *is = ffp->is;
     double remaining_time = 0.0;
+
     while (!is->abort_request) {
         if (remaining_time > 0.0)
             av_usleep((int)(int64_t)(remaining_time * 1000000.0));
@@ -4990,9 +5144,17 @@ void ffp_frame_queue_push(FrameQueue *f)
     return frame_queue_push(f);
 }
 
-int ffp_queue_picture(FFPlayer *ffp, AVFrame *src_frame, double pts, double duration, int64_t pos, int serial)
+int ffp_queue_picture(
+    FFPlayer *ffp,
+    AVFrame *src_frame,
+    double pts,
+    double duration,
+    int64_t pos,
+    int serial,
+    int64_t *queue_wait_us)
 {
-    return queue_picture(ffp, src_frame, pts, duration, pos, serial);
+    return queue_picture(
+        ffp, src_frame, pts, duration, pos, serial, queue_wait_us);
 }
 
 bool ffp_is_video_picture_queue_pressured(FFPlayer *ffp)
@@ -5292,17 +5454,9 @@ void ffp_set_playback_rate(FFPlayer *ffp, float rate)
     if (!ffp || !isfinite(rate) || rate <= 0.0f)
         return;
 
-    av_log(ffp, AV_LOG_INFO, "Playback rate: %f\n", rate);
+    av_log(ffp, AV_LOG_INFO, "Playback rate requested: %f\n", rate);
     ffp->pf_playback_rate = rate;
-    ffp->pf_playback_rate_changed = 1;
-    if (ffp->is && ffp->is->play_mutex) {
-        SDL_LockMutex(ffp->is->play_mutex);
-        set_clock_speed(&ffp->is->audclk, rate);
-        set_clock_speed(&ffp->is->vidclk, rate);
-        set_clock_speed(&ffp->is->extclk, rate);
-        SDL_UnlockMutex(ffp->is->play_mutex);
-    }
-    ffpipenode_set_playback_rate(ffp->node_vdec, rate);
+    (void)ijk_playback_rate_request(&ffp->playback_rate, rate);
 }
 
 void ffp_set_playback_volume(FFPlayer *ffp, float volume)

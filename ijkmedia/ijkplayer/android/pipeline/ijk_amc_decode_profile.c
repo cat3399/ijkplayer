@@ -3,10 +3,9 @@
 /*
  * Copyright (c) 2026 The ijkplayer contributors
  *
- * Versioned, per-decoder capability storage.  Version three deliberately does
- * not consume profiles that may have learned from startup or seek traffic.
- * Every persisted profile is anchored by a cadence-stable sustained rate;
- * failure-only observations are never considered device capability.
+ * Versioned, per-decoder capability storage.  Version four invalidates the
+ * earlier presentation-driven samples: only decoder-stage observations that
+ * were free of picture-queue backpressure may become persistent capability.
  */
 
 #include "ijk_amc_decode_profile.h"
@@ -21,8 +20,8 @@
 #include <string.h>
 #include <unistd.h>
 
-#define IJK_AMC_PROFILE_MAGIC "IJKAMC3"
-#define IJK_AMC_PROFILE_SUFFIX ".v3"
+#define IJK_AMC_PROFILE_MAGIC "IJKAMC4"
+#define IJK_AMC_PROFILE_SUFFIX ".v4"
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif

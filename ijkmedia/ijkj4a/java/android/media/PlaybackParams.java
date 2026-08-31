@@ -4,4 +4,5 @@ package android.media;
 @MinApi(23)
 public class PlaybackParams {
     public PlaybackParams setSpeed(float speed);
+    public float getSpeed();
 }

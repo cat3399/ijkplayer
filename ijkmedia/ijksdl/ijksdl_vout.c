@@ -50,6 +50,28 @@ void SDL_VoutFreeP(SDL_Vout **pvout)
     SDL_VoutFree(*pvout);
     *pvout = NULL;
 }
+int SDL_VoutDisplayYUVOverlayAtTime(
+    SDL_Vout *vout,
+    SDL_VoutOverlay *overlay,
+    int64_t render_time_ns)
+{
+    if (vout && overlay && render_time_ns > 0 &&
+        vout->display_overlay_at_time) {
+        return vout->display_overlay_at_time(
+            vout, overlay, render_time_ns);
+    }
+    return SDL_VoutDisplayYUVOverlay(vout, overlay);
+}
+
+bool SDL_VoutSupportsDisplayAtTime(
+    SDL_Vout *vout,
+    const SDL_VoutOverlay *overlay)
+{
+    return vout && overlay && vout->display_overlay_at_time &&
+           vout->supports_display_at_time &&
+           vout->supports_display_at_time(vout, overlay);
+}
+
 
 int SDL_VoutDisplayYUVOverlay(SDL_Vout *vout, SDL_VoutOverlay *overlay)
 {

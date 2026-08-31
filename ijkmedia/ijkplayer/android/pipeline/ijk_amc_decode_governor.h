@@ -1,9 +1,9 @@
 /*
  * Copyright (c) 2026 The ijkplayer contributors
  *
- * Adaptive MediaCodec decode controller.  Capacity estimation, frame
- * admission and codec-stall recovery share one lifecycle but have separate
- * state and signals: ordinary overload never requests a codec flush.
+ * MediaCodec admission and health coordinator.  Decoder capacity estimation
+ * is composed as a separate stage; decoded-frame cadence belongs to the
+ * codec-independent video frame selector.
  */
 
 #ifndef IJK_AMC_DECODE_GOVERNOR_H
@@ -13,8 +13,7 @@
 #include <stdint.h>
 #include <stdatomic.h>
 
-#include "ijk_amc_decode_profile.h"
-#include "ijk_video_telemetry.h"
+#include "ijk_amc_capacity_estimator.h"
 
 typedef enum IJKAMCInputAction {
     IJK_AMC_INPUT_ADMIT = 0,
@@ -23,33 +22,12 @@ typedef enum IJKAMCInputAction {
     IJK_AMC_INPUT_FLUSH_AND_ADMIT,
 } IJKAMCInputAction;
 
-typedef enum IJKAMCCapacityAssessment {
-    IJK_AMC_CAPACITY_NONE = 0,
-    IJK_AMC_CAPACITY_WARMUP,
-    IJK_AMC_CAPACITY_STABLE,
-    IJK_AMC_CAPACITY_NEUTRAL,
-    IJK_AMC_CAPACITY_OVERLOAD,
-} IJKAMCCapacityAssessment;
-
-typedef struct IJKAMCOutputAction {
-    bool drop;
-    bool target_changed;
-    bool profile_changed;
-    IJKAMCCapacityAssessment assessment;
-    double target_rate;
-    double decoder_rate;
-    double presentation_rate;
-    double measured_media_rate;
-    double presentation_interval_p95;
-    double wall_lateness;
-    double display_lateness;
-    double late_drop_ratio;
-} IJKAMCOutputAction;
+typedef IJKAMCCapacityResult IJKAMCOutputAction;
 
 /*
- * Input-thread fields are grouped before the output-thread estimator state.
- * Cross-thread values are atomics; neither the packet hot path nor the video
- * refresh thread takes the controller lifecycle mutex.
+ * Input-thread fields are atomics or input-thread-owned.  The capacity
+ * estimator is output-thread-owned and is quiesced by the pipeline lifecycle
+ * before it is reconstructed or persisted.
  */
 typedef struct IJKAMCDecodeGovernor {
     double source_rate;
@@ -63,47 +41,19 @@ typedef struct IJKAMCDecodeGovernor {
     atomic_uint dropped_inputs;
 
     atomic_int profile_sustained_rate_milli;
-    atomic_int profile_fallback_rate_milli;
     atomic_int profile_failed_rate_milli;
-    atomic_uint profile_sustained_observations;
-    atomic_uint profile_failure_observations;
 
     _Atomic int64_t first_input_us;
     _Atomic int64_t last_input_us;
     _Atomic int64_t last_output_us;
     atomic_uint inputs_since_output;
 
-    /* Input thread: evenly spaced admission, with no accumulated drop debt. */
     double admission_phase;
     unsigned int consecutive_input_drops;
     int last_input_target_milli;
 
-    /* Output thread: proven bounds and rolling capacity window. */
-    double sustained_rate;
-    double fallback_rate;
-    double failed_rate;
-    unsigned int sustained_observations;
-    unsigned int failure_observations;
-
-    int64_t window_start_us;
-    int64_t window_last_output_us;
-    double window_first_pts;
-    double window_last_pts;
-    double window_first_lateness;
-    double window_last_lateness;
-    double window_max_lateness;
-    unsigned int window_outputs;
-    unsigned int window_admitted_inputs;
-    unsigned int warmup_windows;
-    unsigned int stable_windows;
-    unsigned int overload_windows;
-    unsigned int neutral_windows;
-    unsigned int cooldown_windows;
+    IJKAMCCapacityEstimator capacity;
     unsigned int observed_reset_sequence;
-    uint64_t total_outputs;
-    bool measurement_suspended;
-    bool target_validated;
-    IJKVideoPresentationSnapshot presentation_baseline;
 } IJKAMCDecodeGovernor;
 
 void ijk_amc_decode_governor_init(
@@ -112,9 +62,7 @@ void ijk_amc_decode_governor_init(
     double playback_rate,
     const IJKAMCDecodeProfile *profile);
 
-void ijk_amc_decode_governor_reset(
-    IJKAMCDecodeGovernor *governor,
-    int64_t now_us);
+void ijk_amc_decode_governor_reset(IJKAMCDecodeGovernor *governor);
 
 void ijk_amc_decode_governor_reset_estimator(
     IJKAMCDecodeGovernor *governor);
@@ -149,10 +97,12 @@ IJKAMCOutputAction ijk_amc_decode_governor_on_output(
     double master_clock,
     int64_t now_us,
     bool measurement_allowed,
-    bool queue_pressured,
-    const IJKVideoPresentationTelemetry *presentation_telemetry);
+    int64_t picture_queue_wait_us);
 
 double ijk_amc_decode_governor_get_target_rate(
+    const IJKAMCDecodeGovernor *governor);
+
+double ijk_amc_decode_governor_get_playback_rate(
     const IJKAMCDecodeGovernor *governor);
 
 bool ijk_amc_decode_governor_recovery_pending(

@@ -65,6 +65,8 @@
 #include "ff_ffmsg_queue.h"
 #include "ff_ffpipenode.h"
 #include "ijk_load_control.h"
+#include "ijk_playback_rate.h"
+#include "ijk_video_frame_release_control.h"
 #include "ijk_video_telemetry.h"
 #include "ijkmeta.h"
 
@@ -202,6 +204,7 @@ typedef struct Frame {
     AVSubtitle sub;
     int serial;
     double pts;           /* presentation timestamp for the frame */
+    int64_t render_time_ns; /* absolute monotonic render deadline, or zero */
     double duration;      /* estimated duration of the frame */
     int64_t pos;          /* byte position of the frame in the input file */
 #ifdef FFP_MERGE
@@ -349,6 +352,7 @@ typedef struct VideoState {
     PacketQueue subtitleq;
 
     double frame_timer;
+    IJKVideoFrameReleaseControl frame_release_control;
     double frame_last_returned_time;
     double frame_last_filter_delay;
     int video_stream;
@@ -685,7 +689,7 @@ typedef struct FFPlayer {
     int         vf_changed;
     int         af_changed;
     float       pf_playback_rate;
-    int         pf_playback_rate_changed;
+    IJKPlaybackRateCoordinator playback_rate;
     float       pf_playback_volume;
     int         pf_playback_volume_changed;
 
@@ -849,7 +853,7 @@ inline static void ffp_reset_internal(FFPlayer *ffp)
     ffp->vf_changed                     = 0;
     ffp->af_changed                     = 0;
     ffp->pf_playback_rate               = 1.0f;
-    ffp->pf_playback_rate_changed       = 0;
+    ijk_playback_rate_init(&ffp->playback_rate, 1.0f);
     ffp->pf_playback_volume             = 1.0f;
     ffp->pf_playback_volume_changed     = 0;
 

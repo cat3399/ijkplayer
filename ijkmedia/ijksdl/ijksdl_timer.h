@@ -66,6 +66,8 @@ typedef struct SDL_SpeedSampler
 void  SDL_SpeedSamplerReset(SDL_SpeedSampler *sampler);
 // return samples per seconds
 float SDL_SpeedSamplerAdd(SDL_SpeedSampler *sampler, int enable_log, const char *log_tag);
+float SDL_SpeedSamplerAddAt(
+    SDL_SpeedSampler *sampler, Uint64 sample_time_ms, int enable_log, const char *log_tag);
 
 
 

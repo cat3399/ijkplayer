@@ -35,5 +35,6 @@ SDL_VoutOverlay *SDL_VoutAMediaCodec_CreateOverlay(int width, int height, SDL_Vo
 
 bool SDL_VoutOverlayAMediaCodec_isKindOf(SDL_VoutOverlay *overlay);
 int  SDL_VoutOverlayAMediaCodec_releaseFrame_l(SDL_VoutOverlay *overlay, SDL_AMediaCodec *acodec, bool render);
+int  SDL_VoutOverlayAMediaCodec_releaseFrameAtTime_l(SDL_VoutOverlay *overlay, SDL_AMediaCodec *acodec, int64_t render_time_ns);
 
 #endif

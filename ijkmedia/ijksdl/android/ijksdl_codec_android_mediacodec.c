@@ -214,6 +214,15 @@ bool SDL_AMediaCodec_isInputBuffersValid(SDL_AMediaCodec* acodec)
     return acodec->func_isInputBuffersValid(acodec);
 }
 
+sdl_amedia_status_t SDL_AMediaCodec_releaseOutputBufferAtTime(
+    SDL_AMediaCodec* acodec, size_t idx, int64_t render_time_ns)
+{
+    if (!acodec || !acodec->func_releaseOutputBufferAtTime)
+        return SDL_AMEDIA_ERROR_UNSUPPORTED;
+    return acodec->func_releaseOutputBufferAtTime(
+        acodec, idx, render_time_ns);
+}
+
 int SDL_AMediaCodec_getSerial(SDL_AMediaCodec* acodec)
 {
     if (!acodec)

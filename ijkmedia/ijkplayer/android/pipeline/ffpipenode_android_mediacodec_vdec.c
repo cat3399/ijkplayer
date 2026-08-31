@@ -41,6 +41,7 @@
 #include "ijkplayer/ff_ffpipenode.h"
 #include "ijkplayer/ff_ffplay.h"
 #include "ijkplayer/ff_ffplay_debug.h"
+#include "ijkplayer/ijk_video_frame_selector.h"
 #include "h264_nal.h"
 #include "hevc_nal.h"
 #include "mpeg4_esds.h"
@@ -131,6 +132,7 @@ typedef struct IJKFF_Pipenode_Opaque {
     float                     input_format_operating_rate;
     float                     codec_operating_rate;
     IJKAMCDecodeGovernor      decode_governor;
+    IJKVideoFrameSelector     frame_selector;
     char                      decode_profile_key[512];
     bool                      decode_governor_initialized;
     atomic_bool               decode_governor_active;
@@ -173,6 +175,7 @@ static void initialize_decode_governor_lifecycle(
     atomic_init(&opaque->decode_profile_dirty, false);
     atomic_init(&opaque->decode_governor_output_readers, 0);
     atomic_init(&opaque->decode_governor_generation, 0);
+    ijk_video_frame_selector_init(&opaque->frame_selector);
 }
 
 static bool begin_decode_governor_output(
@@ -380,6 +383,8 @@ static void initialize_decode_governor(IJKFF_Pipenode *node)
             ? opaque->requested_playback_rate
             : 1.0f,
         loaded > 0 ? &profile : NULL);
+    ijk_video_frame_selector_reset(
+        &opaque->frame_selector, -1);
     opaque->decode_governor_initialized = true;
     atomic_store_explicit(
         &opaque->decode_profile_dirty, false, memory_order_relaxed);
@@ -1544,9 +1549,7 @@ static int process_codec_control(
     if (decoder_state_discarded) {
         opaque->waiting_for_keyframe = true;
         if (opaque->decode_governor_initialized) {
-            ijk_amc_decode_governor_reset(
-                &opaque->decode_governor,
-                av_gettime_relative());
+            ijk_amc_decode_governor_reset(&opaque->decode_governor);
         }
     }
 
@@ -2378,72 +2381,40 @@ static int handle_decoded_frame(
     double pts = frame->pts == AV_NOPTS_VALUE
                      ? NAN
                      : frame->pts * av_q2d(tb);
-    bool adaptive_observed = false;
+    bool adaptive_active = false;
     bool drop = false;
+    int64_t queue_wait_us = 0;
     int ret = 0;
 
     if (begin_decode_governor_output(opaque)) {
         int64_t output_now_us = av_gettime_relative();
 
+        adaptive_active = true;
+        ijk_amc_decode_governor_on_decoder_output(
+            &opaque->decode_governor, output_now_us);
         if (is->paused) {
-            ijk_amc_decode_governor_on_decoder_output(
-                &opaque->decode_governor, output_now_us);
             /* Keep normal picture-queue backpressure while paused. */
             ijk_amc_decode_governor_reset_estimator(
                 &opaque->decode_governor);
+            ijk_video_frame_selector_reset(
+                &opaque->frame_selector,
+                is->viddec.pkt_serial);
         } else if (isfinite(pts)) {
-            double master_clock = ffp_get_master_clock(is);
-            bool measurement_allowed =
-                ffp->first_video_frame_rendered &&
-                (!is->audio_st || ffp->first_audio_frame_rendered) &&
-                !is->seek_req &&
-                !is->video_accurate_seek_req &&
-                !is->audio_accurate_seek_req &&
-                !is->buffering_on &&
-                !opaque->waiting_for_keyframe &&
-                isfinite(master_clock);
-            bool queue_pressured =
-                ffp_is_video_picture_queue_pressured(ffp);
-            IJKAMCOutputAction action =
-                ijk_amc_decode_governor_on_output(
-                    &opaque->decode_governor,
-                    pts,
-                    master_clock,
-                    output_now_us,
-                    measurement_allowed,
-                    queue_pressured,
-                    &ffp->video_presentation_telemetry);
-
-            adaptive_observed = true;
             ffp->stat.decode_frame_count++;
-            drop = action.drop;
-            if (action.profile_changed) {
-                atomic_store_explicit(
-                    &opaque->decode_profile_dirty,
-                    true,
-                    memory_order_release);
-            }
-            if (action.target_changed) {
-                ALOGI(
-                    "MediaCodec adaptive: state=%d target=%.3f "
-                    "decoder=%.3f present=%.3f media=%.3f p95=%.3f "
-                    "display-late=%.3f\n",
-                    action.assessment,
-                    action.target_rate,
-                    action.decoder_rate,
-                    action.presentation_rate,
-                    action.measured_media_rate,
-                    action.presentation_interval_p95,
-                    action.display_lateness);
-            }
-        } else {
-            ijk_amc_decode_governor_on_decoder_output(
-                &opaque->decode_governor, output_now_us);
+            drop = ijk_video_frame_selector_should_drop(
+                &opaque->frame_selector,
+                is->viddec.pkt_serial,
+                pts,
+                opaque->decode_governor.source_rate,
+                ijk_amc_decode_governor_get_target_rate(
+                    &opaque->decode_governor),
+                ijk_amc_decode_governor_get_playback_rate(
+                    &opaque->decode_governor));
         }
         end_decode_governor_output(opaque);
     }
 
-    if (!adaptive_observed &&
+    if (!adaptive_active &&
         (ffp->framedrop > 0 ||
                (ffp->framedrop &&
                 ffp_get_master_sync_type(is) != AV_SYNC_VIDEO_MASTER))) {
@@ -2472,22 +2443,66 @@ static int handle_decoded_frame(
                 (SDL_AMediaCodecBufferProxy **)&frame->opaque,
                 false);
         }
-        av_frame_unref(frame);
-        return 0;
+    } else {
+        ret = ffp_queue_picture(
+            ffp,
+            frame,
+            pts,
+            duration,
+            -1,
+            is->viddec.pkt_serial,
+            &queue_wait_us);
+        if (ret && frame->opaque) {
+            SDL_VoutAndroid_releaseBufferProxyP(
+                opaque->weak_vout,
+                (SDL_AMediaCodecBufferProxy **)&frame->opaque,
+                false);
+        }
     }
 
-    ret = ffp_queue_picture(
-        ffp,
-        frame,
-        pts,
-        duration,
-        -1,
-        is->viddec.pkt_serial);
-    if (ret && frame->opaque) {
-        SDL_VoutAndroid_releaseBufferProxyP(
-            opaque->weak_vout,
-            (SDL_AMediaCodecBufferProxy **)&frame->opaque,
-            false);
+    if (adaptive_active && isfinite(pts) && !is->paused && ret >= 0 &&
+        begin_decode_governor_output(opaque)) {
+        double master_clock = ffp_get_master_clock(is);
+        bool measurement_allowed =
+            ffp->first_video_frame_rendered &&
+            (!is->audio_st || ffp->first_audio_frame_rendered) &&
+            !is->seek_req &&
+            !is->video_accurate_seek_req &&
+            !is->audio_accurate_seek_req &&
+            !is->buffering_on &&
+            !opaque->waiting_for_keyframe &&
+            isfinite(master_clock);
+        IJKAMCOutputAction action =
+            ijk_amc_decode_governor_on_output(
+                &opaque->decode_governor,
+                pts,
+                master_clock,
+                av_gettime_relative(),
+                measurement_allowed,
+                queue_wait_us);
+
+        if (action.profile_changed) {
+            atomic_store_explicit(
+                &opaque->decode_profile_dirty,
+                true,
+                memory_order_release);
+        }
+        if (action.assessment != IJK_AMC_CAPACITY_NONE) {
+            ALOGI(
+                "MediaCodec capacity: state=%d changed=%d target=%.3f "
+                "input=%.3f decoder=%.3f media=%.3f "
+                "late=%.3f growth=%.3f queue-wait=%.4f\n",
+                action.assessment,
+                action.target_changed ? 1 : 0,
+                action.target_rate,
+                action.admitted_rate,
+                action.decoder_rate,
+                action.measured_media_rate,
+                action.wall_lateness,
+                action.lateness_growth,
+                action.queue_wait_ratio);
+        }
+        end_decode_governor_output(opaque);
     }
     av_frame_unref(frame);
     return ret;

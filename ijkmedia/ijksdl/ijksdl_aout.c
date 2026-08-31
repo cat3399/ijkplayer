@@ -22,6 +22,7 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include <math.h>
 #include "ijksdl_aout.h"
 #include <stdlib.h>
 #include "ijkplayer/ff_ffplay_def.h"
@@ -98,12 +99,11 @@ void SDL_AoutSetDefaultLatencySeconds(SDL_Aout *aout, double latency)
     }
 }
 
-void SDL_AoutSetPlaybackRate(SDL_Aout *aout, float playbackRate)
+float SDL_AoutSetPlaybackRate(SDL_Aout *aout, float playbackRate)
 {
-    if (aout) {
-        if (aout->func_set_playback_rate)
-            aout->func_set_playback_rate(aout, playbackRate);
-    }
+    if (aout && aout->func_set_playback_rate)
+        return aout->func_set_playback_rate(aout, playbackRate);
+    return NAN;
 }
 
 void SDL_AoutSetPlaybackVolume(SDL_Aout *aout, float volume)

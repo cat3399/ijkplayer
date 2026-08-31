@@ -189,3 +189,14 @@ int  SDL_VoutOverlayAMediaCodec_releaseFrame_l(SDL_VoutOverlay *overlay, SDL_AMe
     SDL_VoutOverlay_Opaque *opaque = overlay->opaque;
     return SDL_VoutAndroid_releaseBufferProxyP_l(opaque->vout, &opaque->buffer_proxy, render);
 }
+int SDL_VoutOverlayAMediaCodec_releaseFrameAtTime_l(
+    SDL_VoutOverlay *overlay,
+    SDL_AMediaCodec *acodec,
+    int64_t render_time_ns)
+{
+    if (!check_object(overlay, __func__))
+        return -1;
+    SDL_VoutOverlay_Opaque *opaque = overlay->opaque;
+    return SDL_VoutAndroid_releaseBufferProxyPAtTime_l(
+        opaque->vout, &opaque->buffer_proxy, render_time_ns);
+}

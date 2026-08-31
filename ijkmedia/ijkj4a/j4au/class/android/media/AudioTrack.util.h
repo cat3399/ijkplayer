@@ -24,8 +24,8 @@
 #include "j4a/j4a_base.h"
 #include "j4a/class/android/media/AudioTrack.h"
 
-void J4AC_android_media_AudioTrack__setSpeed(JNIEnv *env, jobject thiz, jfloat speed);
-void J4AC_android_media_AudioTrack__setSpeed__catchAll(JNIEnv *env, jobject thiz, jfloat speed);
+jfloat J4AC_android_media_AudioTrack__setSpeed(JNIEnv *env, jobject thiz, jfloat speed);
+jfloat J4AC_android_media_AudioTrack__setSpeed__catchAll(JNIEnv *env, jobject thiz, jfloat speed);
 
 #ifdef J4A_HAVE_SIMPLE__J4AC_android_media_AudioTrack
 #define J4AC_AudioTrack__setSpeed           J4AC_android_media_AudioTrack__setSpeed

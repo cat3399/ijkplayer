@@ -67,13 +67,20 @@ struct SDL_Vout {
     SDL_VoutOverlay *(*create_overlay)(int width, int height, int frame_format, SDL_Vout *vout);
     void (*free_l)(SDL_Vout *vout);
     int (*display_overlay)(SDL_Vout *vout, SDL_VoutOverlay *overlay);
-
+    int (*display_overlay_at_time)(
+        SDL_Vout *vout, SDL_VoutOverlay *overlay, int64_t render_time_ns);
+    bool (*supports_display_at_time)(
+        SDL_Vout *vout, const SDL_VoutOverlay *overlay);
     Uint32 overlay_format;
 };
 
 void SDL_VoutFree(SDL_Vout *vout);
 void SDL_VoutFreeP(SDL_Vout **pvout);
 int  SDL_VoutDisplayYUVOverlay(SDL_Vout *vout, SDL_VoutOverlay *overlay);
+int  SDL_VoutDisplayYUVOverlayAtTime(SDL_Vout *vout, SDL_VoutOverlay *overlay, int64_t render_time_ns);
+bool SDL_VoutSupportsDisplayAtTime(
+    SDL_Vout *vout,
+    const SDL_VoutOverlay *overlay);
 int  SDL_VoutSetOverlayFormat(SDL_Vout *vout, Uint32 overlay_format);
 
 SDL_VoutOverlay *SDL_Vout_CreateOverlay(int width, int height, int frame_format, SDL_Vout *vout);

@@ -69,6 +69,8 @@ void J4AC_android_media_MediaCodec__setParameters__catchAll(JNIEnv *env, jobject
 jint J4AC_android_media_MediaCodec__dequeueOutputBuffer(JNIEnv *env, jobject thiz, jobject info, jlong timeoutUs);
 jint J4AC_android_media_MediaCodec__dequeueOutputBuffer__catchAll(JNIEnv *env, jobject thiz, jobject info, jlong timeoutUs);
 void J4AC_android_media_MediaCodec__releaseOutputBuffer(JNIEnv *env, jobject thiz, jint index, jboolean render);
+void J4AC_android_media_MediaCodec__releaseOutputBufferAtTime(JNIEnv *env, jobject thiz, jint index, jlong renderTimestampNs);
+void J4AC_android_media_MediaCodec__releaseOutputBufferAtTime__catchAll(JNIEnv *env, jobject thiz, jint index, jlong renderTimestampNs);
 void J4AC_android_media_MediaCodec__releaseOutputBuffer__catchAll(JNIEnv *env, jobject thiz, jint index, jboolean render);
 void J4AC_android_media_MediaCodec__start(JNIEnv *env, jobject thiz);
 void J4AC_android_media_MediaCodec__start__catchAll(JNIEnv *env, jobject thiz);
@@ -126,6 +128,8 @@ int J4A_loadClass__J4AC_android_media_MediaCodec(JNIEnv *env);
 #define J4AC_MediaCodec__setParameters__catchAll J4AC_android_media_MediaCodec__setParameters__catchAll
 #define J4AC_MediaCodec__dequeueOutputBuffer J4AC_android_media_MediaCodec__dequeueOutputBuffer
 #define J4AC_MediaCodec__dequeueOutputBuffer__catchAll J4AC_android_media_MediaCodec__dequeueOutputBuffer__catchAll
+#define J4AC_MediaCodec__releaseOutputBufferAtTime J4AC_android_media_MediaCodec__releaseOutputBufferAtTime
+#define J4AC_MediaCodec__releaseOutputBufferAtTime__catchAll J4AC_android_media_MediaCodec__releaseOutputBufferAtTime__catchAll
 #define J4AC_MediaCodec__releaseOutputBuffer J4AC_android_media_MediaCodec__releaseOutputBuffer
 #define J4AC_MediaCodec__releaseOutputBuffer__catchAll J4AC_android_media_MediaCodec__releaseOutputBuffer__catchAll
 #define J4AC_MediaCodec__start J4AC_android_media_MediaCodec__start

@@ -45,6 +45,7 @@ typedef struct J4AC_android_media_MediaCodec {
     jmethodID method_setParameters;
     jmethodID method_dequeueOutputBuffer;
     jmethodID method_releaseOutputBuffer;
+    jmethodID method_releaseOutputBufferAtTime;
     jmethodID method_start;
     jmethodID method_stop;
     jmethodID method_flush;
@@ -522,6 +523,20 @@ void J4AC_android_media_MediaCodec__releaseOutputBuffer__catchAll(JNIEnv *env, j
     J4A_ExceptionCheck__catchAll(env);
 }
 
+void J4AC_android_media_MediaCodec__releaseOutputBufferAtTime(JNIEnv *env, jobject thiz, jint index, jlong renderTimestampNs)
+{
+    (*env)->CallVoidMethod(
+        env, thiz,
+        class_J4AC_android_media_MediaCodec.method_releaseOutputBufferAtTime,
+        index, renderTimestampNs);
+}
+
+void J4AC_android_media_MediaCodec__releaseOutputBufferAtTime__catchAll(JNIEnv *env, jobject thiz, jint index, jlong renderTimestampNs)
+{
+    J4AC_android_media_MediaCodec__releaseOutputBufferAtTime(env, thiz, index, renderTimestampNs);
+    J4A_ExceptionCheck__catchAll(env);
+}
+
 void J4AC_android_media_MediaCodec__start(JNIEnv *env, jobject thiz)
 {
     (*env)->CallVoidMethod(env, thiz, class_J4AC_android_media_MediaCodec.method_start);
@@ -666,6 +681,16 @@ int J4A_loadClass__J4AC_android_media_MediaCodec(JNIEnv *env)
     class_J4AC_android_media_MediaCodec.method_releaseOutputBuffer = J4A_GetMethodID__catchAll(env, class_id, name, sign);
     if (class_J4AC_android_media_MediaCodec.method_releaseOutputBuffer == NULL)
         goto fail;
+
+    if (J4A_GetSystemAndroidApiLevel(env) >= 21) {
+        class_id = class_J4AC_android_media_MediaCodec.id;
+        name = "releaseOutputBuffer";
+        sign = "(IJ)V";
+        class_J4AC_android_media_MediaCodec.method_releaseOutputBufferAtTime =
+            J4A_GetMethodID__catchAll(env, class_id, name, sign);
+        if (class_J4AC_android_media_MediaCodec.method_releaseOutputBufferAtTime == NULL)
+            goto fail;
+    }
 
     class_id = class_J4AC_android_media_MediaCodec.id;
     name     = "start";

@@ -31,6 +31,7 @@
 #include "ijksdl/ijksdl_container.h"
 #include "ijksdl/ijksdl_egl.h"
 #include "ijksdl/ffmpeg/ijksdl_vout_overlay_ffmpeg.h"
+#include "ijksdl_android_jni.h"
 #include "ijksdl_codec_android_mediacodec.h"
 #include "ijksdl_inc_internal_android.h"
 #include "ijksdl_vout_overlay_android_mediacodec.h"
@@ -139,7 +140,10 @@ static void func_free_l(SDL_Vout *vout)
     SDL_Vout_FreeInternal(vout);
 }
 
-static int func_display_overlay_l(SDL_Vout *vout, SDL_VoutOverlay *overlay)
+static int func_display_overlay_at_time_l(
+    SDL_Vout *vout,
+    SDL_VoutOverlay *overlay,
+    int64_t render_time_ns)
 {
     SDL_Vout_Opaque *opaque = vout->opaque;
     ANativeWindow *native_window = opaque->native_window;
@@ -168,7 +172,12 @@ static int func_display_overlay_l(SDL_Vout *vout, SDL_VoutOverlay *overlay)
     case SDL_FCC__AMC: {
         // only ANativeWindow support
         IJK_EGL_terminate(opaque->egl);
-        return SDL_VoutOverlayAMediaCodec_releaseFrame_l(overlay, NULL, true);
+        if (render_time_ns > 0) {
+            return SDL_VoutOverlayAMediaCodec_releaseFrameAtTime_l(
+                overlay, NULL, render_time_ns);
+        }
+        return SDL_VoutOverlayAMediaCodec_releaseFrame_l(
+            overlay, NULL, true);
     }
     case SDL_FCC_RV24:
     case SDL_FCC_I420:
@@ -193,12 +202,42 @@ static int func_display_overlay_l(SDL_Vout *vout, SDL_VoutOverlay *overlay)
     return SDL_Android_NativeWindow_display_l(native_window, overlay); 
 }
 
-static int func_display_overlay(SDL_Vout *vout, SDL_VoutOverlay *overlay)
+static int func_display_overlay_l(
+    SDL_Vout *vout, SDL_VoutOverlay *overlay)
+{
+    return func_display_overlay_at_time_l(vout, overlay, 0);
+}
+
+static int func_display_overlay(
+    SDL_Vout *vout, SDL_VoutOverlay *overlay)
 {
     SDL_LockMutex(vout->mutex);
     int retval = func_display_overlay_l(vout, overlay);
     SDL_UnlockMutex(vout->mutex);
     return retval;
+}
+
+static int func_display_overlay_at_time(
+    SDL_Vout *vout,
+    SDL_VoutOverlay *overlay,
+    int64_t render_time_ns)
+{
+    int retval;
+
+    SDL_LockMutex(vout->mutex);
+    retval = func_display_overlay_at_time_l(
+        vout, overlay, render_time_ns);
+    SDL_UnlockMutex(vout->mutex);
+    return retval;
+}
+
+static bool func_supports_display_at_time(
+    SDL_Vout *vout,
+    const SDL_VoutOverlay *overlay)
+{
+    (void)vout;
+    return overlay && overlay->format == SDL_FCC__AMC &&
+           SDL_Android_GetApiLevel() >= 21;
 }
 
 static SDL_Class g_nativewindow_class = {
@@ -226,6 +265,8 @@ SDL_Vout *SDL_VoutAndroid_CreateForANativeWindow()
     vout->create_overlay  = func_create_overlay;
     vout->free_l          = func_free_l;
     vout->display_overlay = func_display_overlay;
+    vout->display_overlay_at_time = func_display_overlay_at_time;
+    vout->supports_display_at_time = func_supports_display_at_time;
 
     return vout;
 fail:
@@ -357,7 +398,11 @@ SDL_AMediaCodecBufferProxy *SDL_VoutAndroid_obtainBufferProxy(SDL_Vout *vout, in
     return proxy;
 }
 
-static int SDL_VoutAndroid_releaseBufferProxy_l(SDL_Vout *vout, SDL_AMediaCodecBufferProxy *proxy, bool render)
+static int SDL_VoutAndroid_releaseBufferProxyAtTime_l(
+    SDL_Vout *vout,
+    SDL_AMediaCodecBufferProxy *proxy,
+    bool render,
+    int64_t render_time_ns)
 {
     SDL_Vout_Opaque *opaque = vout->opaque;
 
@@ -394,7 +439,14 @@ static int SDL_VoutAndroid_releaseBufferProxy_l(SDL_Vout *vout, SDL_AMediaCodecB
         return 0;
     }
 
-    sdl_amedia_status_t amc_ret = SDL_AMediaCodec_releaseOutputBuffer(opaque->acodec, proxy->buffer_index, render);    
+    sdl_amedia_status_t amc_ret;
+    if (render && render_time_ns > 0) {
+        amc_ret = SDL_AMediaCodec_releaseOutputBufferAtTime(
+            opaque->acodec, proxy->buffer_index, render_time_ns);
+    } else {
+        amc_ret = SDL_AMediaCodec_releaseOutputBuffer(
+            opaque->acodec, proxy->buffer_index, render);
+    }
     if (amc_ret != SDL_AMEDIA_OK) {
         ALOGW("%s: [%d] !!!!!!!! proxy %d: vout: %d idx: %d render: %s, fake: %s",
             __func__,
@@ -412,6 +464,14 @@ static int SDL_VoutAndroid_releaseBufferProxy_l(SDL_Vout *vout, SDL_AMediaCodecB
     return 0;
 }
 
+static int SDL_VoutAndroid_releaseBufferProxy_l(
+    SDL_Vout *vout,
+    SDL_AMediaCodecBufferProxy *proxy,
+    bool render)
+{
+    return SDL_VoutAndroid_releaseBufferProxyAtTime_l(
+        vout, proxy, render, 0);
+}
 static int SDL_VoutAndroid_releaseBufferProxy(SDL_Vout *vout, SDL_AMediaCodecBufferProxy *proxy, bool render)
 {
     int ret = 0;
@@ -445,6 +505,20 @@ int SDL_VoutAndroid_releaseBufferProxyP_l(SDL_Vout *vout, SDL_AMediaCodecBufferP
         return 0;
 
     ret = SDL_VoutAndroid_releaseBufferProxy_l(vout, *proxy, render);
+    *proxy = NULL;
+    return ret;
+}
+int SDL_VoutAndroid_releaseBufferProxyPAtTime_l(
+    SDL_Vout *vout,
+    SDL_AMediaCodecBufferProxy **proxy,
+    int64_t render_time_ns)
+{
+    int ret;
+
+    if (!proxy)
+        return 0;
+    ret = SDL_VoutAndroid_releaseBufferProxyAtTime_l(
+        vout, *proxy, true, render_time_ns);
     *proxy = NULL;
     return ret;
 }

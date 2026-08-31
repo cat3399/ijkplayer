@@ -29,6 +29,9 @@ public class MediaCodec {
     public final int  dequeueInputBuffer(long timeoutUs);
     public final void queueInputBuffer(int index, int offset, int size, long presentationTimeUs, int flags);
 
+    @MinApi(21)
+    public final void releaseOutputBuffer(int index, long renderTimestampNs);
+
     @MinApi(23)
     public final void setParameters(Bundle params);
 

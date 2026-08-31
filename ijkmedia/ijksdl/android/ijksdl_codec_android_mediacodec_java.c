@@ -413,6 +413,31 @@ sdl_amedia_status_t SDL_AMediaCodecJava_releaseOutputBuffer(SDL_AMediaCodec* aco
     return SDL_AMEDIA_OK;
 }
 
+sdl_amedia_status_t SDL_AMediaCodecJava_releaseOutputBufferAtTime(
+    SDL_AMediaCodec* acodec, size_t idx, int64_t render_time_ns)
+{
+    JNIEnv *env = NULL;
+    SDL_AMediaCodec_Opaque *opaque;
+
+    AMCTRACE("%s", __func__);
+    if (JNI_OK != SDL_JNI_SetupThreadEnv(&env) ||
+        J4A_GetSystemAndroidApiLevel(env) < 21) {
+        return SDL_AMEDIA_ERROR_UNSUPPORTED;
+    }
+
+    opaque = (SDL_AMediaCodec_Opaque *)acodec->opaque;
+    J4AC_MediaCodec__releaseOutputBufferAtTime(
+        env,
+        opaque->android_media_codec,
+        (jint)idx,
+        (jlong)render_time_ns);
+    if (J4A_ExceptionCheck__catchAll(env)) {
+        ALOGE("%s: releaseOutputBufferAtTime\n", __func__);
+        return SDL_AMEDIA_ERROR_UNKNOWN;
+    }
+    return SDL_AMEDIA_OK;
+}
+
 bool SDL_AMediaCodecJava_isInputBuffersValid(SDL_AMediaCodec* acodec)
 {
     SDL_AMediaCodec_Opaque *opaque = acodec->opaque;
@@ -455,6 +480,7 @@ static SDL_AMediaCodec* SDL_AMediaCodecJava_init(JNIEnv *env, jobject android_me
     acodec->func_dequeueOutputBuffer    = SDL_AMediaCodecJava_dequeueOutputBuffer;
     acodec->func_getOutputFormat        = SDL_AMediaCodecJava_getOutputFormat;
     acodec->func_releaseOutputBuffer    = SDL_AMediaCodecJava_releaseOutputBuffer;
+    acodec->func_releaseOutputBufferAtTime = SDL_AMediaCodecJava_releaseOutputBufferAtTime;
 
     acodec->func_isInputBuffersValid    = SDL_AMediaCodecJava_isInputBuffersValid;
 

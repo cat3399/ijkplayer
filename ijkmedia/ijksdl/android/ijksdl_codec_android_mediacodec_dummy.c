@@ -115,6 +115,13 @@ static sdl_amedia_status_t SDL_AMediaCodecDummy_releaseOutputBuffer(SDL_AMediaCo
     return SDL_AMEDIA_OK;
 }
 
+static sdl_amedia_status_t SDL_AMediaCodecDummy_releaseOutputBufferAtTime(
+    SDL_AMediaCodec* acodec, size_t idx, int64_t render_time_ns)
+{
+    DMY_TRACE("%s", __func__);
+    return SDL_AMEDIA_OK;
+}
+
 static bool SDL_AMediaCodecDummy_isInputBuffersValid(SDL_AMediaCodec* acodec)
 {
     return !acodec->opaque->request_stop;
@@ -149,6 +156,7 @@ SDL_AMediaCodec* SDL_AMediaCodecDummy_create()
     acodec->func_dequeueOutputBuffer    = SDL_AMediaCodecDummy_dequeueOutputBuffer;
     acodec->func_getOutputFormat        = SDL_AMediaCodecDummy_getOutputFormat;
     acodec->func_releaseOutputBuffer    = SDL_AMediaCodecDummy_releaseOutputBuffer;
+    acodec->func_releaseOutputBufferAtTime = SDL_AMediaCodecDummy_releaseOutputBufferAtTime;
 
     acodec->func_isInputBuffersValid    = SDL_AMediaCodecDummy_isInputBuffersValid;
 

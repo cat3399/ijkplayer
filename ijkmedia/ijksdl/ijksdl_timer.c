@@ -132,9 +132,15 @@ void SDL_SpeedSamplerReset(SDL_SpeedSampler *sampler)
     sampler->capacity = sizeof(sampler->samples) / sizeof(Uint64);
 }
 
-float SDL_SpeedSamplerAdd(SDL_SpeedSampler *sampler, int enable_log, const char *log_tag)
+float SDL_SpeedSamplerAddAt(
+    SDL_SpeedSampler *sampler,
+    Uint64 current,
+    int enable_log,
+    const char *log_tag)
 {
-    Uint64 current = SDL_GetTickHR();
+    Uint64 first;
+    float samples_per_second;
+
     sampler->samples[sampler->next_index] = current;
     sampler->next_index++;
     sampler->next_index %= sampler->capacity;
@@ -148,7 +154,11 @@ float SDL_SpeedSamplerAdd(SDL_SpeedSampler *sampler, int enable_log, const char 
     if (sampler->count < 2)
         return 0;
 
-    float samples_per_second = 1000.0f * (sampler->count - 1) / (current - sampler->samples[sampler->first_index]);
+    first = sampler->samples[sampler->first_index];
+    if (current <= first)
+        return 0;
+    samples_per_second =
+        1000.0f * (sampler->count - 1) / (current - first);
 
     if (enable_log && (sampler->last_log_time + 1000 < current || sampler->last_log_time > current)) {
         sampler->last_log_time = current;
@@ -156,6 +166,13 @@ float SDL_SpeedSamplerAdd(SDL_SpeedSampler *sampler, int enable_log, const char 
     }
 
     return samples_per_second;
+}
+
+float SDL_SpeedSamplerAdd(
+    SDL_SpeedSampler *sampler, int enable_log, const char *log_tag)
+{
+    return SDL_SpeedSamplerAddAt(
+        sampler, SDL_GetTickHR(), enable_log, log_tag);
 }
 
 

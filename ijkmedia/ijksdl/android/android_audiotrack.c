@@ -358,11 +358,7 @@ int SDL_Android_AudioTrack_getAudioSessionId(JNIEnv *env, SDL_Android_AudioTrack
     return audioSessionId;
 }
 
-void SDL_Android_AudioTrack_setSpeed(JNIEnv *env, SDL_Android_AudioTrack *atrack, float speed)
+float SDL_Android_AudioTrack_setSpeed(JNIEnv *env, SDL_Android_AudioTrack *atrack, float speed)
 {
-    J4AC_AudioTrack__setSpeed(env, atrack->thiz, speed);
-    if (J4A_ExceptionCheck__catchAll(env))
-        return;
-
-    return;
+    return J4AC_AudioTrack__setSpeed__catchAll(env, atrack->thiz, speed);
 }
