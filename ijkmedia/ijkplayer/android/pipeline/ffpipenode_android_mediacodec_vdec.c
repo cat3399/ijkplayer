@@ -1062,7 +1062,14 @@ static int reconfigure_codec_l(JNIEnv *env, IJKFF_Pipenode *node, jobject new_su
     SDL_JNI_DeleteGlobalRefP(env, &prev_jsurface);
 
     if (!opaque->acodec) {
+        ffp_startup_trace_mark(
+            opaque->ffp, FFP_STARTUP_MEDIACODEC_CREATE_BEGIN, NULL);
         opaque->acodec = create_codec_l(env, node);
+        ffp_startup_trace_mark(
+            opaque->ffp,
+            FFP_STARTUP_MEDIACODEC_CREATE_END,
+            "created=%d",
+            opaque->acodec != NULL);
         if (!opaque->acodec) {
             ALOGE("%s:open_video_decoder: create_codec failed\n", __func__);
             ret = -1;
@@ -1090,6 +1097,8 @@ static int reconfigure_codec_l(JNIEnv *env, IJKFF_Pipenode *node, jobject new_su
         assert(opaque->weak_vout);
     }
 
+    ffp_startup_trace_mark(
+        opaque->ffp, FFP_STARTUP_MEDIACODEC_CONFIGURE_BEGIN, NULL);
     amc_ret = SDL_AMediaCodec_configure_surface(env, opaque->acodec, opaque->input_aformat, opaque->jsurface, NULL, 0);
     if (amc_ret != SDL_AMEDIA_OK) {
         ALOGE("%s:configure_surface: failed\n", __func__);
@@ -1097,12 +1106,18 @@ static int reconfigure_codec_l(JNIEnv *env, IJKFF_Pipenode *node, jobject new_su
         goto fail;
     }
 
+    ffp_startup_trace_mark(
+        opaque->ffp, FFP_STARTUP_MEDIACODEC_CONFIGURE_END, NULL);
+    ffp_startup_trace_mark(
+        opaque->ffp, FFP_STARTUP_MEDIACODEC_START_BEGIN, NULL);
     amc_ret = SDL_AMediaCodec_start(opaque->acodec);
     if (amc_ret != SDL_AMEDIA_OK) {
         ALOGE("%s:SDL_AMediaCodec_start: failed\n", __func__);
         ret = -1;
         goto fail;
     }
+    ffp_startup_trace_mark(
+        opaque->ffp, FFP_STARTUP_MEDIACODEC_START_END, NULL);
     mark_codec_started(node);
 
     opaque->acodec_first_dequeue_output_request = true;
@@ -1157,18 +1172,26 @@ static int configure_codec_l(JNIEnv *env, IJKFF_Pipenode *node, jobject new_surf
         opaque->frame_width  = opaque->codecpar->width;
         opaque->frame_height = opaque->codecpar->height;
     }
+    ffp_startup_trace_mark(
+        opaque->ffp, FFP_STARTUP_MEDIACODEC_CONFIGURE_BEGIN, NULL);
     amc_ret = SDL_AMediaCodec_configure_surface(env, opaque->acodec, opaque->input_aformat, opaque->jsurface, NULL, 0);
     if (amc_ret != SDL_AMEDIA_OK) {
         ALOGE("%s:configure_surface: failed\n", __func__);
         ret = -1;
         goto fail;
     }
+    ffp_startup_trace_mark(
+        opaque->ffp, FFP_STARTUP_MEDIACODEC_CONFIGURE_END, NULL);
+    ffp_startup_trace_mark(
+        opaque->ffp, FFP_STARTUP_MEDIACODEC_START_BEGIN, NULL);
     amc_ret = SDL_AMediaCodec_start(opaque->acodec);
     if (amc_ret != SDL_AMEDIA_OK) {
         ALOGE("%s:SDL_AMediaCodec_start: failed\n", __func__);
         ret = -1;
         goto fail;
     }
+    ffp_startup_trace_mark(
+        opaque->ffp, FFP_STARTUP_MEDIACODEC_START_END, NULL);
     mark_codec_started(node);
 
     opaque->acodec_first_dequeue_output_request = true;
@@ -1888,6 +1911,14 @@ static int feed_input_buffer_common(
         return 0;
     }
 
+    if (!end_of_stream) {
+        ffp_startup_trace_mark(
+            opaque->ffp,
+            FFP_STARTUP_FIRST_MEDIACODEC_INPUT,
+            "size=%zd pts_us=%" PRId64,
+            copy_size,
+            timestamp);
+    }
     opaque->input_packet_count++;
     if (atomic_load_explicit(
             &opaque->decode_governor_active, memory_order_acquire) &&
@@ -2086,6 +2117,14 @@ static int drain_output_buffer_l(JNIEnv *env, IJKFF_Pipenode *node, int64_t time
                 node, output_buffer_index, &bufferInfo,
                 output_eos_serial))
             goto done;
+
+        ffp_startup_trace_mark(
+            ffp,
+            FFP_STARTUP_FIRST_MEDIACODEC_OUTPUT,
+            "size=%d pts_us=%" PRId64 " flags=%u",
+            bufferInfo.size,
+            bufferInfo.presentationTimeUs,
+            bufferInfo.flags);
 
 #ifdef FFP_SHOW_AMC_VDPS
         {
@@ -2581,6 +2620,9 @@ static int func_run_sync_loop(IJKFF_Pipenode *node) {
     int                    enqueue_count = 0;
     AVFrame               *frame         = NULL;
     AVRational             frame_rate    = av_guess_frame_rate(is->ic, is->video_st, NULL);
+
+    ffp_startup_trace_mark(
+        ffp, FFP_STARTUP_VIDEO_DECODER_THREAD, "mode=sync_loop");
     if (!opaque->acodec) {
         return ffp_video_thread(ffp);
     }
@@ -2639,6 +2681,9 @@ static int func_run_sync(IJKFF_Pipenode *node)
     int                    got_frame = 0;
     int                    output_eos_serial = -1;
     AVRational             frame_rate = av_guess_frame_rate(is->ic, is->video_st, NULL);
+
+    ffp_startup_trace_mark(
+        ffp, FFP_STARTUP_VIDEO_DECODER_THREAD, "mode=split_io");
 
     if (!opaque->acodec) {
         return ffp_video_thread(ffp);
@@ -2858,7 +2903,14 @@ IJKFF_Pipenode *ffpipenode_init_decoder_from_android_mediacodec(FFPlayer *ffp, I
 
     ALOGI("%s:use default mediacodec name: %s\n", __func__, ffp->mediacodec_default_name);
     strcpy(opaque->mcc.codec_name, ffp->mediacodec_default_name);
+    ffp_startup_trace_mark(
+        ffp, FFP_STARTUP_MEDIACODEC_CREATE_BEGIN, "mode=async_init");
     opaque->acodec = SDL_AMediaCodecJava_createByCodecName(env, ffp->mediacodec_default_name);
+    ffp_startup_trace_mark(
+        ffp,
+        FFP_STARTUP_MEDIACODEC_CREATE_END,
+        "created=%d mode=async_init",
+        opaque->acodec != NULL);
 
     if (!opaque->acodec) {
         goto fail;
@@ -2938,6 +2990,12 @@ IJKFF_Pipenode *ffpipenode_create_video_decoder_from_android_mediacodec(FFPlayer
         ALOGE("amc: no suitable codec\n");
         goto fail;
     }
+    ffp_startup_trace_mark(
+        ffp,
+        FFP_STARTUP_MEDIACODEC_SELECTED,
+        "codec=%s mime=%s",
+        opaque->mcc.codec_name,
+        opaque->mcc.codec_mime_type);
 
     ret = recreate_format_l(env, node);
     if (ret) {

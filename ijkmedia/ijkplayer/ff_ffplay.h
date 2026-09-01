@@ -56,6 +56,10 @@ void      ffp_set_option_intptr(FFPlayer *ffp, int opt_category, const char *nam
 int       ffp_get_video_codec_info(FFPlayer *ffp, char **codec_info);
 int       ffp_get_audio_codec_info(FFPlayer *ffp, char **codec_info);
 
+void      ffp_startup_trace_reset(FFPlayer *ffp);
+void      ffp_startup_trace_mark(FFPlayer *ffp, FFPStartupTraceStage stage,
+                                 const char *detail_format, ...);
+
 /* playback controll */
 int       ffp_prepare_async_l(FFPlayer *ffp, const char *file_name);
 int       ffp_start_from_l(FFPlayer *ffp, long msec);

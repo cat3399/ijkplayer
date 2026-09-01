@@ -34,6 +34,7 @@
 #include <limits.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <fcntl.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -146,6 +147,86 @@ static AVPacket flush_pkt;
 #if CONFIG_AVFILTER
 // FFP_MERGE: opt_add_vfilter
 #endif
+
+static const char *ffp_startup_trace_stage_name(FFPStartupTraceStage stage)
+{
+    static const char *const names[FFP_STARTUP_TRACE_STAGE_COUNT] = {
+        [FFP_STARTUP_PREPARE_BEGIN] = "prepare_begin",
+        [FFP_STARTUP_READ_THREAD_BEGIN] = "read_thread_begin",
+        [FFP_STARTUP_OPEN_INPUT_BEGIN] = "open_input_begin",
+        [FFP_STARTUP_OPEN_INPUT_END] = "open_input_end",
+        [FFP_STARTUP_FIND_STREAM_INFO_BEGIN] = "find_stream_info_begin",
+        [FFP_STARTUP_FIND_STREAM_INFO_END] = "find_stream_info_end",
+        [FFP_STARTUP_STREAMS_SELECTED] = "streams_selected",
+        [FFP_STARTUP_AUDIO_OPEN_BEGIN] = "audio_open_begin",
+        [FFP_STARTUP_AUDIO_OPEN_END] = "audio_open_end",
+        [FFP_STARTUP_VIDEO_OPEN_BEGIN] = "video_open_begin",
+        [FFP_STARTUP_MEDIACODEC_SELECTED] = "mediacodec_selected",
+        [FFP_STARTUP_MEDIACODEC_CREATE_BEGIN] = "mediacodec_create_begin",
+        [FFP_STARTUP_MEDIACODEC_CREATE_END] = "mediacodec_create_end",
+        [FFP_STARTUP_MEDIACODEC_CONFIGURE_BEGIN] = "mediacodec_configure_begin",
+        [FFP_STARTUP_MEDIACODEC_CONFIGURE_END] = "mediacodec_configure_end",
+        [FFP_STARTUP_MEDIACODEC_START_BEGIN] = "mediacodec_start_begin",
+        [FFP_STARTUP_MEDIACODEC_START_END] = "mediacodec_start_end",
+        [FFP_STARTUP_VIDEO_OPEN_END] = "video_open_end",
+        [FFP_STARTUP_PREPARED] = "prepared",
+        [FFP_STARTUP_PLAYBACK_START] = "playback_start",
+        [FFP_STARTUP_FIRST_AUDIO_PACKET] = "first_audio_packet",
+        [FFP_STARTUP_FIRST_VIDEO_PACKET] = "first_video_packet",
+        [FFP_STARTUP_VIDEO_DECODER_THREAD] = "video_decoder_thread",
+        [FFP_STARTUP_FIRST_MEDIACODEC_INPUT] = "first_mediacodec_input",
+        [FFP_STARTUP_FIRST_MEDIACODEC_OUTPUT] = "first_mediacodec_output",
+        [FFP_STARTUP_FIRST_VIDEO_FRAME_QUEUED] = "first_video_frame_queued",
+        [FFP_STARTUP_FIRST_AUDIO_FRAME_DECODED] = "first_audio_frame_decoded",
+        [FFP_STARTUP_FIRST_AUDIO_FRAME_RENDERED] = "first_audio_frame_rendered",
+        [FFP_STARTUP_BUFFER_READY] = "buffer_ready",
+        [FFP_STARTUP_FIRST_SURFACE_RELEASE] = "first_surface_release",
+    };
+
+    return stage >= 0 && stage < FFP_STARTUP_TRACE_STAGE_COUNT
+               ? names[stage] : "unknown";
+}
+
+void ffp_startup_trace_reset(FFPlayer *ffp)
+{
+    if (!ffp)
+        return;
+
+    __atomic_store_n(&ffp->startup_trace_origin_us,
+                     av_gettime_relative(), __ATOMIC_RELEASE);
+    __atomic_store_n(&ffp->startup_trace_marked, 0, __ATOMIC_RELEASE);
+}
+
+void ffp_startup_trace_mark(FFPlayer *ffp, FFPStartupTraceStage stage,
+                            const char *detail_format, ...)
+{
+    uint64_t bit;
+    int64_t origin_us;
+    int64_t elapsed_us;
+    char detail[256] = { 0 };
+
+    if (!ffp || stage < 0 || stage >= FFP_STARTUP_TRACE_STAGE_COUNT)
+        return;
+    bit = UINT64_C(1) << stage;
+    if (__atomic_fetch_or(&ffp->startup_trace_marked, bit,
+                          __ATOMIC_ACQ_REL) & bit)
+        return;
+    origin_us = __atomic_load_n(&ffp->startup_trace_origin_us,
+                                __ATOMIC_ACQUIRE);
+    if (origin_us <= 0)
+        return;
+    elapsed_us = av_gettime_relative() - origin_us;
+    if (detail_format) {
+        va_list args;
+        va_start(args, detail_format);
+        vsnprintf(detail, sizeof(detail), detail_format, args);
+        va_end(args);
+    }
+    av_log(ffp, AV_LOG_INFO,
+           "IJKSTART stage=%s elapsed_us=%" PRId64 "%s%s\n",
+           ffp_startup_trace_stage_name(stage), elapsed_us,
+           detail[0] ? " " : "", detail);
+}
 
 #define IJKVERSION_GET_MAJOR(x)     ((x >> 16) & 0xFF)
 #define IJKVERSION_GET_MINOR(x)     ((x >>  8) & 0xFF)
@@ -1065,6 +1146,12 @@ static void video_image_display2(FFPlayer *ffp)
             FFP_SHOW_VFPS_FFPLAY,
             "vfps[ffplay]");
         if (!ffp->first_video_frame_rendered) {
+            ffp_startup_trace_mark(
+                ffp,
+                FFP_STARTUP_FIRST_SURFACE_RELEASE,
+                "display_result=%d scheduled_ahead_us=%" PRId64,
+                display_result,
+                FFMAX(INT64_C(0), presentation_wall_us - release_wall_us));
             ffp->first_video_frame_rendered = 1;
             ffp_notify_msg1(ffp, FFP_MSG_VIDEO_RENDERING_START);
         }
@@ -2010,6 +2097,13 @@ static int queue_picture(
         frame_queue_push(&is->pictq);
         if (!is->viddec.first_frame_decoded) {
             ALOGD("Video: first frame decoded\n");
+            ffp_startup_trace_mark(
+                ffp,
+                FFP_STARTUP_FIRST_VIDEO_FRAME_QUEUED,
+                "pts_us=%" PRId64,
+                isfinite(pts)
+                    ? (int64_t)llround(pts * 1000000.0)
+                    : INT64_C(-1));
             ffp_notify_msg1(ffp, FFP_MSG_VIDEO_DECODED_START);
             is->viddec.first_frame_decoded_time = SDL_GetTickHR();
             is->viddec.first_frame_decoded = 1;
@@ -3029,6 +3123,8 @@ reload:
 #endif
     if (!is->auddec.first_frame_decoded) {
         ALOGD("avcodec/Audio: first frame decoded\n");
+        ffp_startup_trace_mark(
+            ffp, FFP_STARTUP_FIRST_AUDIO_FRAME_DECODED, NULL);
         ffp_notify_msg1(ffp, FFP_MSG_AUDIO_DECODED_START);
         is->auddec.first_frame_decoded_time = SDL_GetTickHR();
         is->auddec.first_frame_decoded = 1;
@@ -3124,6 +3220,8 @@ static void sdl_audio_callback(void *opaque, Uint8 *stream, int len)
         sync_clock_to_slave(&is->extclk, &is->audclk);
     }
     if (!ffp->first_audio_frame_rendered) {
+        ffp_startup_trace_mark(
+            ffp, FFP_STARTUP_FIRST_AUDIO_FRAME_RENDERED, NULL);
         ffp->first_audio_frame_rendered = 1;
         ffp_notify_msg1(ffp, FFP_MSG_AUDIO_RENDERING_START);
     }
@@ -3569,6 +3667,8 @@ static int read_thread(void *arg)
     int initial_position_demuxer_handled = 0;
     int initial_position_handled = 0;
 
+    ffp_startup_trace_mark(ffp, FFP_STARTUP_READ_THREAD_BEGIN, NULL);
+
     if (!wait_mutex) {
         av_log(NULL, AV_LOG_FATAL, "SDL_CreateMutex(): %s\n", SDL_GetError());
         ret = AVERROR(ENOMEM);
@@ -3615,12 +3715,15 @@ static int read_thread(void *arg)
         ffp->start_time = milliseconds_to_fftime(ffp->initial_position_ms);
         av_dict_set_int(&ffp->format_opts, "initial_position", ffp->start_time, 0);
     }
+    ffp_startup_trace_mark(ffp, FFP_STARTUP_OPEN_INPUT_BEGIN, NULL);
     err = avformat_open_input(&ic, is->filename, is->iformat, &ffp->format_opts);
     if (err < 0) {
         print_error(is->filename, err);
         ret = -1;
         goto fail;
     }
+    ffp_startup_trace_mark(
+        ffp, FFP_STARTUP_OPEN_INPUT_END, "streams=%u", ic->nb_streams);
     ffp_notify_msg1(ffp, FFP_MSG_OPEN_INPUT);
 
     if (scan_all_pmts_set)
@@ -3658,6 +3761,9 @@ static int read_thread(void *arg)
         AVDictionary **opts = setup_find_stream_info_opts(ic, ffp->codec_opts);
         int orig_nb_streams = ic->nb_streams;
 
+        ffp_startup_trace_mark(
+            ffp, FFP_STARTUP_FIND_STREAM_INFO_BEGIN,
+            "streams=%d", orig_nb_streams);
         do {
             if (av_stristart(is->filename, "data:", NULL) && orig_nb_streams > 0) {
                 for (i = 0; i < orig_nb_streams; i++) {
@@ -3672,6 +3778,9 @@ static int read_thread(void *arg)
             }
             err = avformat_find_stream_info(ic, opts);
         } while(0);
+        ffp_startup_trace_mark(
+            ffp, FFP_STARTUP_FIND_STREAM_INFO_END,
+            "ret=%d streams=%u", err, ic->nb_streams);
         ffp_notify_msg1(ffp, FFP_MSG_FIND_STREAM_INFO);
 
         for (i = 0; i < orig_nb_streams; i++)
@@ -3768,6 +3877,13 @@ static int read_thread(void *arg)
                                  st_index[AVMEDIA_TYPE_VIDEO]),
                                 NULL, 0);
 
+    ffp_startup_trace_mark(
+        ffp, FFP_STARTUP_STREAMS_SELECTED,
+        "video=%d audio=%d subtitle=%d",
+        st_index[AVMEDIA_TYPE_VIDEO],
+        st_index[AVMEDIA_TYPE_AUDIO],
+        st_index[AVMEDIA_TYPE_SUBTITLE]);
+
     is->show_mode = ffp->show_mode;
 #ifdef FFP_MERGE // bbc: dunno if we need this
     if (st_index[AVMEDIA_TYPE_VIDEO] >= 0) {
@@ -3781,7 +3897,13 @@ static int read_thread(void *arg)
 
     /* open the streams */
     if (st_index[AVMEDIA_TYPE_AUDIO] >= 0) {
-        stream_component_open(ffp, st_index[AVMEDIA_TYPE_AUDIO]);
+        int audio_open_ret;
+        ffp_startup_trace_mark(ffp, FFP_STARTUP_AUDIO_OPEN_BEGIN, NULL);
+        audio_open_ret = stream_component_open(
+            ffp, st_index[AVMEDIA_TYPE_AUDIO]);
+        ffp_startup_trace_mark(
+            ffp, FFP_STARTUP_AUDIO_OPEN_END,
+            "ret=%d", audio_open_ret);
     } else {
         ffp->av_sync_type = AV_SYNC_VIDEO_MASTER;
         is->av_sync_type  = ffp->av_sync_type;
@@ -3789,7 +3911,10 @@ static int read_thread(void *arg)
 
     ret = -1;
     if (st_index[AVMEDIA_TYPE_VIDEO] >= 0) {
+        ffp_startup_trace_mark(ffp, FFP_STARTUP_VIDEO_OPEN_BEGIN, NULL);
         ret = stream_component_open(ffp, st_index[AVMEDIA_TYPE_VIDEO]);
+        ffp_startup_trace_mark(
+            ffp, FFP_STARTUP_VIDEO_OPEN_END, "ret=%d", ret);
     }
     if (is->show_mode == SHOW_MODE_NONE)
         is->show_mode = ret >= 0 ? SHOW_MODE_VIDEO : SHOW_MODE_RDFT;
@@ -3847,6 +3972,7 @@ static int read_thread(void *arg)
         ffp_notify_msg3(ffp, FFP_MSG_SAR_CHANGED, codecpar->sample_aspect_ratio.num, codecpar->sample_aspect_ratio.den);
     }
     ffp->prepared = true;
+    ffp_startup_trace_mark(ffp, FFP_STARTUP_PREPARED, NULL);
     ffp_notify_msg1(ffp, FFP_MSG_PREPARED);
     if (!ffp->render_wait_start && !ffp->start_on_prepared) {
         while (is->pause_req && !is->abort_request) {
@@ -4150,10 +4276,18 @@ static int read_thread(void *arg)
                 (double)(ffp->start_time != AV_NOPTS_VALUE ? ffp->start_time : 0) / 1000000
                 <= ((double)ffp->duration / 1000000);
         if (pkt->stream_index == is->audio_stream && pkt_in_play_range) {
+            int packet_size = pkt->size;
             packet_queue_put(&is->audioq, pkt);
+            ffp_startup_trace_mark(
+                ffp, FFP_STARTUP_FIRST_AUDIO_PACKET,
+                "size=%d packets=%d", packet_size, is->audioq.nb_packets);
         } else if (pkt->stream_index == is->video_stream && pkt_in_play_range
                    && !(is->video_st && (is->video_st->disposition & AV_DISPOSITION_ATTACHED_PIC))) {
+            int packet_size = pkt->size;
             packet_queue_put(&is->videoq, pkt);
+            ffp_startup_trace_mark(
+                ffp, FFP_STARTUP_FIRST_VIDEO_PACKET,
+                "size=%d packets=%d", packet_size, is->videoq.nb_packets);
         } else if (pkt->stream_index == is->subtitle_stream && pkt_in_play_range) {
             packet_queue_put(&is->subtitleq, pkt);
         } else {
@@ -4847,6 +4981,9 @@ int ffp_prepare_async_l(FFPlayer *ffp, const char *file_name)
     assert(!ffp->is);
     assert(file_name);
 
+    ffp_startup_trace_reset(ffp);
+    ffp_startup_trace_mark(ffp, FFP_STARTUP_PREPARE_BEGIN, NULL);
+
     if (av_stristart(file_name, "rtmp", NULL) ||
         av_stristart(file_name, "rtsp", NULL)) {
         // There is total different meaning for 'timeout' option in rtmp
@@ -4924,6 +5061,7 @@ int ffp_start_l(FFPlayer *ffp)
     if (!is)
         return EIJK_NULL_IS_PTR;
 
+    ffp_startup_trace_mark(ffp, FFP_STARTUP_PLAYBACK_START, NULL);
     toggle_pause(ffp, 0);
     return 0;
 }
@@ -5322,6 +5460,15 @@ void ffp_check_buffering_l(FFPlayer *ffp)
          is->audioq.abort_request) &&
         (is->videoq.nb_packets >= 2 || is->video_stream < 0 ||
          is->videoq.abort_request)) {
+        ffp_startup_trace_mark(
+            ffp, FFP_STARTUP_BUFFER_READY,
+            "cached_ms=%" PRId64 " target_ms=%" PRId64
+            " bytes=%d audio_packets=%d video_packets=%d",
+            cached_duration_ms,
+            target_duration_ms,
+            cached_size,
+            is->audioq.nb_packets,
+            is->videoq.nb_packets);
         ffp_toggle_buffering(ffp, 0);
     }
 }
