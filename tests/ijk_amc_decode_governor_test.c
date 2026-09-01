@@ -285,7 +285,8 @@ static IJKAMCCapacityResult emit_estimator_window(
     double playback_rate,
     double decoder_rate,
     double admitted_rate,
-    double media_speed)
+    double media_speed,
+    double master_clock_offset)
 {
     IJKAMCCapacityResult result = {0};
     int64_t interval_us =
@@ -307,7 +308,7 @@ static IJKAMCCapacityResult emit_estimator_window(
             required_rate,
             playback_rate,
             *pts,
-            *pts,
+            *pts + master_clock_offset,
             *now_us,
             true,
             0,
@@ -317,6 +318,32 @@ static IJKAMCCapacityResult emit_estimator_window(
     }
     assert(!"capacity window did not complete");
     return result;
+}
+
+static void test_decoder_evidence_is_independent_of_presentation(void)
+{
+    IJKAMCCapacityEstimator estimator;
+    IJKAMCCapacityResult result;
+    int64_t now_us = 1000000;
+    double pts = 0.0;
+    uint64_t admitted = 0;
+    unsigned int index;
+
+    ijk_amc_capacity_estimator_init(&estimator, 30.0, NULL);
+    result = emit_estimator_window(
+        &estimator, &now_us, &pts, &admitted,
+        30.0, 60.0, 2.0, 30.0, 30.0, 1.5, 1.2);
+    assert(result.assessment == IJK_AMC_CAPACITY_WARMUP);
+    for (index = 0; index < 3; ++index) {
+        result = emit_estimator_window(
+            &estimator, &now_us, &pts, &admitted,
+            30.0, 60.0, 2.0, 30.0, 30.0, 1.5, 1.2);
+        assert(result.assessment == IJK_AMC_CAPACITY_STABLE);
+    }
+    assert(result.measured_media_rate < 1.6);
+    assert(result.wall_lateness > 0.5);
+    assert(result.target_changed);
+    assert(fabs(result.target_rate - 36.0) < 0.01);
 }
 
 static void test_first_failure_closes_discovery(void)
@@ -336,11 +363,11 @@ static void test_first_failure_closes_discovery(void)
     ijk_amc_capacity_estimator_init(&estimator, 30.0, &cached);
     result = emit_estimator_window(
         &estimator, &now_us, &pts, &admitted,
-        36.0, 60.0, 2.0, 15.0, 36.0, 0.8);
+        36.0, 60.0, 2.0, 15.0, 36.0, 0.8, 0.0);
     assert(result.assessment == IJK_AMC_CAPACITY_WARMUP);
     result = emit_estimator_window(
         &estimator, &now_us, &pts, &admitted,
-        36.0, 60.0, 2.0, 15.0, 36.0, 0.8);
+        36.0, 60.0, 2.0, 15.0, 36.0, 0.8, 0.0);
     assert(result.assessment == IJK_AMC_CAPACITY_OVERLOAD);
     assert(result.target_changed);
     assert(fabs(result.target_rate - 30.0) < 0.01);
@@ -355,17 +382,17 @@ static void test_first_failure_closes_discovery(void)
         &estimator, now_us, admitted);
     result = emit_estimator_window(
         &estimator, &now_us, &pts, &admitted,
-        30.0, 60.0, 2.0, 30.0, 30.0, 2.0);
+        30.0, 60.0, 2.0, 30.0, 30.0, 2.0, 0.0);
     assert(result.assessment == IJK_AMC_CAPACITY_WARMUP);
     (void)emit_estimator_window(
         &estimator, &now_us, &pts, &admitted,
-        30.0, 60.0, 2.0, 30.0, 30.0, 2.0);
+        30.0, 60.0, 2.0, 30.0, 30.0, 2.0, 0.0);
     (void)emit_estimator_window(
         &estimator, &now_us, &pts, &admitted,
-        30.0, 60.0, 2.0, 30.0, 30.0, 2.0);
+        30.0, 60.0, 2.0, 30.0, 30.0, 2.0, 0.0);
     result = emit_estimator_window(
         &estimator, &now_us, &pts, &admitted,
-        30.0, 60.0, 2.0, 30.0, 30.0, 2.0);
+        30.0, 60.0, 2.0, 30.0, 30.0, 2.0, 0.0);
     assert(!result.target_changed);
     assert(fabs(result.target_rate - 30.0) < 0.01);
 }
@@ -453,6 +480,7 @@ int main(int argc, char **argv)
     test_uniform_input_admission();
     test_stable_decoder_probes_once_upward();
     test_picture_queue_wait_preserves_positive_evidence();
+    test_decoder_evidence_is_independent_of_presentation();
     test_first_failure_closes_discovery();
     test_capability_is_not_playback_rate_specific();
     test_stall_recovery_is_separate_from_overload();

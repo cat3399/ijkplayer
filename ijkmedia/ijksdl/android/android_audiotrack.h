@@ -30,7 +30,7 @@
 #include "../ijksdl_audio.h"
 #include "../ijksdl_aout.h"
 
-#define AUDIOTRACK_PLAYBACK_MAXSPEED (2)
+#define AUDIOTRACK_PLAYBACK_MAX_SPEED (4)
 
 typedef struct SDL_Android_AudioTrack_Spec {
     enum StreamType {
@@ -95,7 +95,8 @@ SDL_Android_AudioTrack *SDL_Android_AudioTrack_new_from_sdl_spec(JNIEnv *env, co
 void SDL_Android_AudioTrack_free(JNIEnv *env, SDL_Android_AudioTrack* atrack);
 
 void SDL_Android_AudioTrack_get_target_spec(SDL_Android_AudioTrack* atrack, SDL_AudioSpec *spec);
-int SDL_Android_AudioTrack_get_min_buffer_size(SDL_Android_AudioTrack* atrack);
+int SDL_Android_AudioTrack_get_callback_buffer_size(SDL_Android_AudioTrack* atrack);
+double SDL_Android_AudioTrack_get_latency_seconds(SDL_Android_AudioTrack* atrack);
 int audiotrack_get_native_output_sample_rate(JNIEnv *env/* = NULL */);
 
 void SDL_Android_AudioTrack_play(JNIEnv *env, SDL_Android_AudioTrack *atrack);

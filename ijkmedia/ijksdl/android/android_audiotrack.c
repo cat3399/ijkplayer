@@ -25,6 +25,7 @@
 #include "android_audiotrack.h"
 
 #include <assert.h>
+#include <limits.h>
 #include "j4au/class/android/media/AudioTrack.util.h"
 #include "ijksdl_android_jni.h"
 #include "../ijksdl_inc_internal.h"
@@ -98,6 +99,41 @@ static int find_android_format(int sdl_format)
     return ENCODING_INVALID;
 }
 
+static int bytes_per_sample(int android_format)
+{
+    switch (android_format) {
+    case ENCODING_PCM_8BIT:
+        return 1;
+    case ENCODING_PCM_16BIT:
+        return 2;
+    case ENCODING_PCM_FLOAT:
+        return 4;
+    default:
+        return 0;
+    }
+}
+
+static int calculate_track_buffer_size(
+    int platform_min_buffer_size,
+    int callback_buffer_size,
+    int requested_buffer_size,
+    int frame_size)
+{
+    int64_t buffer_size =
+        (int64_t)platform_min_buffer_size *
+            AUDIOTRACK_PLAYBACK_MAX_SPEED +
+        callback_buffer_size;
+    int64_t remainder;
+
+    if (buffer_size < requested_buffer_size)
+        buffer_size = requested_buffer_size;
+    remainder = buffer_size % frame_size;
+    if (remainder != 0)
+        buffer_size += frame_size - remainder;
+    return buffer_size > 0 && buffer_size <= INT_MAX
+        ? (int)buffer_size : -1;
+}
+
 typedef struct SDL_Android_AudioTrack {
     jobject thiz;
 
@@ -105,7 +141,8 @@ typedef struct SDL_Android_AudioTrack {
 
     jbyteArray  byte_buffer;
     int         byte_buffer_capacity;
-    int         min_buffer_size;
+    int         buffer_size;
+    int         callback_buffer_size;
     float       max_volume;
     float       min_volume;
 } SDL_Android_AudioTrack;
@@ -119,6 +156,8 @@ static void SDL_Android_AudioTrack_get_default_spec(SDL_Android_AudioTrack_Spec 
     spec->audio_format = ENCODING_PCM_16BIT;
     spec->buffer_size_in_bytes = 0;
     spec->mode = MODE_STREAM;
+    spec->write_mode = WRITE_BLOCKING;
+    spec->sdl_samples = 0;
 }
 
 #define STREAM_MUSIC 3
@@ -200,33 +239,77 @@ SDL_Android_AudioTrack *SDL_Android_AudioTrack_new_from_spec(JNIEnv *env, SDL_An
         atrack->spec.sample_rate_in_hz /= 2;   
     }
 
-    int min_buffer_size = J4AC_AudioTrack__getMinBufferSize(env,
-        atrack->spec.sample_rate_in_hz,
-        atrack->spec.channel_config,
-        atrack->spec.audio_format);
-    if (J4A_ExceptionCheck__catchAll(env) || min_buffer_size <= 0) {
-        ALOGE("%s: J4AC_AudioTrack__getMinBufferSize: return %d:", __func__, min_buffer_size);
+    int channel_count = find_sdl_channel(atrack->spec.channel_config);
+    int sample_size = bytes_per_sample(atrack->spec.audio_format);
+    int frame_size = channel_count * sample_size;
+    if (frame_size <= 0) {
+        ALOGE("%s: invalid PCM frame size", __func__);
         free(atrack);
         return NULL;
     }
 
-    // for fast playback
-    min_buffer_size *= AUDIOTRACK_PLAYBACK_MAXSPEED;
+    int platform_min_buffer_size = J4AC_AudioTrack__getMinBufferSize(env,
+        atrack->spec.sample_rate_in_hz,
+        atrack->spec.channel_config,
+        atrack->spec.audio_format);
+    if (J4A_ExceptionCheck__catchAll(env) ||
+        platform_min_buffer_size <= 0) {
+        ALOGE("%s: J4AC_AudioTrack__getMinBufferSize: return %d:",
+              __func__, platform_min_buffer_size);
+        free(atrack);
+        return NULL;
+    }
+
+    int64_t callback_buffer_size =
+        (int64_t)atrack->spec.sdl_samples * frame_size;
+    if (callback_buffer_size <= 0)
+        callback_buffer_size = atrack->spec.buffer_size_in_bytes;
+    if (callback_buffer_size <= 0)
+        callback_buffer_size = platform_min_buffer_size;
+    callback_buffer_size +=
+        (frame_size - callback_buffer_size % frame_size) % frame_size;
+    if (callback_buffer_size > INT_MAX) {
+        ALOGE("%s: callback buffer is too large", __func__);
+        free(atrack);
+        return NULL;
+    }
+
+    /*
+     * AudioTrack raises its minimum frame count with playback speed. Size
+     * for the largest supported rate and retain one producer quantum as
+     * scheduling headroom; callback cadence and device capacity stay
+     * independent values.
+     */
+    int track_buffer_size = calculate_track_buffer_size(
+        platform_min_buffer_size,
+        (int)callback_buffer_size,
+        atrack->spec.buffer_size_in_bytes,
+        frame_size);
+    if (track_buffer_size <= 0) {
+        ALOGE("%s: invalid AudioTrack buffer size", __func__);
+        free(atrack);
+        return NULL;
+    }
 
     atrack->thiz = J4AC_AudioTrack__AudioTrack__asGlobalRef__catchAll(env, 
         atrack->spec.stream_type,
         atrack->spec.sample_rate_in_hz,
         atrack->spec.channel_config,
         atrack->spec.audio_format,
-        min_buffer_size,
+        track_buffer_size,
         atrack->spec.mode);
     if (!atrack->thiz) {
         free(atrack);
         return NULL;
     }
 
-    atrack->min_buffer_size = min_buffer_size;
-    atrack->spec.buffer_size_in_bytes = min_buffer_size;
+    atrack->buffer_size = track_buffer_size;
+    atrack->callback_buffer_size = (int)callback_buffer_size;
+    atrack->spec.buffer_size_in_bytes = track_buffer_size;
+    ALOGI("%s: platform_min=%d callback=%d track=%d max_speed=%d",
+          __func__, platform_min_buffer_size,
+          atrack->callback_buffer_size, atrack->buffer_size,
+          AUDIOTRACK_PLAYBACK_MAX_SPEED);
     // atrack->max_volume = J4AC_AudioTrack__getMaxVolume__catchAll(env);
     // atrack->min_volume = J4AC_AudioTrack__getMinVolume__catchAll(env);
     atrack->max_volume = 1.0f;
@@ -250,7 +333,8 @@ SDL_Android_AudioTrack *SDL_Android_AudioTrack_new_from_sdl_spec(JNIEnv *env, co
     atrack_spec.sample_rate_in_hz = sdl_spec->freq;
     atrack_spec.channel_config = find_android_channel(sdl_spec->channels);
     atrack_spec.audio_format = find_android_format(sdl_spec->format);
-    atrack_spec.buffer_size_in_bytes = sdl_spec->size;
+    atrack_spec.buffer_size_in_bytes = 0;
+    atrack_spec.sdl_samples = sdl_spec->samples;
 
     return SDL_Android_AudioTrack_new_from_spec(env, &atrack_spec);
 }
@@ -275,14 +359,33 @@ void SDL_Android_AudioTrack_get_target_spec(SDL_Android_AudioTrack *atrack, SDL_
     sdl_spec->freq = atrack_spec->sample_rate_in_hz;
     sdl_spec->channels = find_sdl_channel(atrack_spec->channel_config);
     sdl_spec->format = find_sdl_format(atrack_spec->audio_format);
-    sdl_spec->size = atrack_spec->buffer_size_in_bytes;
+    sdl_spec->samples = atrack_spec->sdl_samples;
+    sdl_spec->size = atrack->callback_buffer_size;
     sdl_spec->silence = 0;
     sdl_spec->padding = 0;
 }
 
-int SDL_Android_AudioTrack_get_min_buffer_size(SDL_Android_AudioTrack* atrack)
+int SDL_Android_AudioTrack_get_callback_buffer_size(SDL_Android_AudioTrack* atrack)
 {
-    return atrack->min_buffer_size;
+    return atrack->callback_buffer_size;
+}
+
+double SDL_Android_AudioTrack_get_latency_seconds(SDL_Android_AudioTrack* atrack)
+{
+    int channel_count;
+    int sample_size;
+    double bytes_per_second;
+
+    if (!atrack)
+        return 0.0;
+    channel_count = find_sdl_channel(atrack->spec.channel_config);
+    sample_size = bytes_per_sample(atrack->spec.audio_format);
+    bytes_per_second = (double)atrack->spec.sample_rate_in_hz *
+        channel_count * sample_size;
+    if (!(bytes_per_second > 0.0))
+        return 0.0;
+    return ((double)atrack->buffer_size + atrack->callback_buffer_size) /
+           bytes_per_second;
 }
 
 void SDL_Android_AudioTrack_play(JNIEnv *env, SDL_Android_AudioTrack *atrack)
@@ -317,7 +420,7 @@ int SDL_Android_AudioTrack_reserve_byte_buffer(JNIEnv *env, SDL_Android_AudioTra
     J4A_DeleteGlobalRef__p(env, &atrack->byte_buffer);
     atrack->byte_buffer_capacity = 0;
 
-    int capacity = IJKMAX(size_in_byte, atrack->min_buffer_size);
+    int capacity = IJKMAX(size_in_byte, atrack->callback_buffer_size);
     atrack->byte_buffer = J4A_NewByteArray__asGlobalRef__catchAll(env, capacity);
     if (!atrack->byte_buffer)
         return -1;

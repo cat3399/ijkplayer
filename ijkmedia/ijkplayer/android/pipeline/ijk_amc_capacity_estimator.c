@@ -17,15 +17,7 @@
 #define IJK_AMC_INCONCLUSIVE_PROBE_WINDOWS     3U
 
 #define IJK_AMC_STABLE_DECODER_RATIO           0.95
-#define IJK_AMC_STABLE_MEDIA_RATIO             0.97
 #define IJK_AMC_OVERLOAD_DECODER_RATIO         0.75
-#define IJK_AMC_OVERLOAD_MEDIA_RATIO           0.90
-#define IJK_AMC_STABLE_LATENESS_SECONDS        0.120
-#define IJK_AMC_OVERLOAD_LATENESS_SECONDS      0.250
-#define IJK_AMC_HARD_LATENESS_SECONDS          0.500
-#define IJK_AMC_STABLE_GROWTH_SECONDS          0.035
-#define IJK_AMC_OVERLOAD_GROWTH_SECONDS        0.080
-#define IJK_AMC_HARD_GROWTH_SECONDS            0.180
 
 /* Any material wait here is downstream backpressure, not decoder evidence. */
 #define IJK_AMC_QUEUE_WAIT_RATIO_LIMIT         0.005
@@ -311,9 +303,9 @@ IJKAMCCapacityResult ijk_amc_capacity_estimator_observe(
     double media_rate = 0.0;
     double lateness_growth;
     bool workload_ready;
-    bool stable;
-    bool overloaded;
-    bool hard_overload;
+    bool decoder_stable;
+    bool decoder_overloaded;
+    bool decoder_hard_overload;
     bool queue_constrained;
 
     if (!estimator || now_us <= 0 || !(target_rate > 0.0) ||
@@ -387,27 +379,25 @@ IJKAMCCapacityResult ijk_amc_capacity_estimator_observe(
 
     workload_ready =
         result.admitted_rate >= target_rate * 0.95;
-    stable =
+    /*
+     * A decoder profile describes MediaCodec throughput, not how quickly
+     * downstream presentation consumes that output. Presentation cadence
+     * and clock lateness remain observable diagnostics, but cannot veto
+     * positive decoder evidence or create negative decoder evidence.
+     */
+    decoder_stable =
         workload_ready &&
         result.decoder_rate >=
-            target_rate * IJK_AMC_STABLE_DECODER_RATIO &&
-        media_rate >= playback_rate * IJK_AMC_STABLE_MEDIA_RATIO &&
-        result.wall_lateness <= IJK_AMC_STABLE_LATENESS_SECONDS &&
-        lateness_growth <= IJK_AMC_STABLE_GROWTH_SECONDS;
-    overloaded =
+            target_rate * IJK_AMC_STABLE_DECODER_RATIO;
+    decoder_overloaded =
         workload_ready &&
-        (result.decoder_rate <
-             target_rate * IJK_AMC_OVERLOAD_DECODER_RATIO ||
-         media_rate < playback_rate * IJK_AMC_OVERLOAD_MEDIA_RATIO ||
-         result.wall_lateness > IJK_AMC_OVERLOAD_LATENESS_SECONDS ||
-         lateness_growth > IJK_AMC_OVERLOAD_GROWTH_SECONDS);
-    hard_overload =
+        result.decoder_rate <
+            target_rate * IJK_AMC_OVERLOAD_DECODER_RATIO;
+    decoder_hard_overload =
         workload_ready &&
-        (result.decoder_rate < target_rate * 0.50 ||
-         result.wall_lateness > IJK_AMC_HARD_LATENESS_SECONDS ||
-         lateness_growth > IJK_AMC_HARD_GROWTH_SECONDS);
+        result.decoder_rate < target_rate * 0.50;
 
-    if (stable) {
+    if (decoder_stable) {
         double next_target;
 
         result.assessment = IJK_AMC_CAPACITY_STABLE;
@@ -441,12 +431,12 @@ IJKAMCCapacityResult ijk_amc_capacity_estimator_observe(
         estimator->inconclusive_windows++;
         close_inconclusive_probe(
             estimator, target_rate, required_rate, &result);
-    } else if (overloaded) {
+    } else if (decoder_overloaded) {
         result.assessment = IJK_AMC_CAPACITY_OVERLOAD;
         estimator->stable_windows = 0;
         estimator->inconclusive_windows = 0;
         estimator->overload_windows++;
-        if (hard_overload ||
+        if (decoder_hard_overload ||
             estimator->overload_windows >= IJK_AMC_OVERLOAD_WINDOWS) {
             apply_failure(
                 estimator,

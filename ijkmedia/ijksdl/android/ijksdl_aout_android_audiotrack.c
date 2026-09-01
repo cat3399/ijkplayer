@@ -29,6 +29,7 @@
 #include <math.h>
 #include <jni.h>
 #include "../ijksdl_inc_internal.h"
+#include "../ijksdl_timer.h"
 #include "../ijksdl_thread.h"
 #include "../ijksdl_aout_internal.h"
 #include "ijksdl_android_jni.h"
@@ -68,6 +69,30 @@ typedef struct SDL_Aout_Opaque {
 
 } SDL_Aout_Opaque;
 
+static int write_audio_buffer(
+    JNIEnv *env,
+    SDL_Aout_Opaque *opaque,
+    SDL_Android_AudioTrack *atrack,
+    uint8_t *buffer,
+    int size)
+{
+    int total = 0;
+
+    while (total < size && !opaque->abort_request &&
+           !opaque->need_flush) {
+        int written = SDL_Android_AudioTrack_write(
+            env, atrack, buffer + total, size - total);
+        if (written < 0)
+            return written;
+        if (written == 0) {
+            SDL_Delay(1);
+            continue;
+        }
+        total += written;
+    }
+    return total;
+}
+
 static int aout_thread_n(JNIEnv *env, SDL_Aout *aout)
 {
     SDL_Aout_Opaque *opaque = aout->opaque;
@@ -75,7 +100,7 @@ static int aout_thread_n(JNIEnv *env, SDL_Aout *aout)
     SDL_AudioCallback audio_cblk = opaque->spec.callback;
     void *userdata = opaque->spec.userdata;
     uint8_t *buffer = opaque->buffer;
-    int copy_size = 256;
+    int copy_size = opaque->buffer_size;
 
     assert(atrack);
     assert(buffer);
@@ -110,20 +135,28 @@ static int aout_thread_n(JNIEnv *env, SDL_Aout *aout)
         }
         SDL_UnlockMutex(opaque->wakeup_mutex);
 
+        if (opaque->abort_request)
+            break;
         audio_cblk(userdata, buffer, copy_size);
-        if (opaque->need_flush) {
-            SDL_Android_AudioTrack_flush(env, atrack);
-            opaque->need_flush = false;
-        }
 
+        SDL_LockMutex(opaque->wakeup_mutex);
+        bool flush_after_callback = opaque->need_flush;
         if (opaque->need_flush) {
             opaque->need_flush = 0;
+        }
+        SDL_UnlockMutex(opaque->wakeup_mutex);
+
+        if (flush_after_callback) {
             SDL_Android_AudioTrack_flush(env, atrack);
-        } else {
-            int written = SDL_Android_AudioTrack_write(env, atrack, buffer, copy_size);
-            if (written != copy_size) {
-                ALOGW("AudioTrack: not all data copied %d/%d", (int)written, (int)copy_size);
-            }
+            continue;
+        }
+
+        int written = write_audio_buffer(
+            env, opaque, atrack, buffer, copy_size);
+        if (written != copy_size && !opaque->need_flush &&
+            !opaque->abort_request) {
+            ALOGW("AudioTrack: not all data copied %d/%d",
+                  written, copy_size);
         }
 
         // TODO: 1 if callback return -1 or 0
@@ -159,9 +192,9 @@ static int aout_open_audio_n(JNIEnv *env, SDL_Aout *aout, const SDL_AudioSpec *d
         return -1;
     }
 
-    opaque->buffer_size = SDL_Android_AudioTrack_get_min_buffer_size(opaque->atrack);
+    opaque->buffer_size = SDL_Android_AudioTrack_get_callback_buffer_size(opaque->atrack);
     if (opaque->buffer_size <= 0) {
-        ALOGE("aout_open_audio_n: failed to getMinBufferSize()");
+        ALOGE("aout_open_audio_n: invalid callback buffer size");
         SDL_Android_AudioTrack_free(env, opaque->atrack);
         opaque->atrack = NULL;
         return -1;
@@ -265,6 +298,14 @@ static int aout_get_audio_session_id(SDL_Aout *aout)
     return opaque->audio_session_id;
 }
 
+static double aout_get_latency_seconds(SDL_Aout *aout)
+{
+    SDL_Aout_Opaque *opaque = aout->opaque;
+
+    return opaque->atrack
+        ? SDL_Android_AudioTrack_get_latency_seconds(opaque->atrack) : 0.0;
+}
+
 static void aout_free_l(SDL_Aout *aout)
 {
     if (!aout)
@@ -320,6 +361,7 @@ SDL_Aout *SDL_AoutAndroid_CreateForAudioTrack()
     aout->flush_audio  = aout_flush_audio;
     aout->set_volume   = aout_set_volume;
     aout->close_audio  = aout_close_audio;
+    aout->func_get_latency_seconds   = aout_get_latency_seconds;
     aout->func_get_audio_session_id = aout_get_audio_session_id;
     aout->func_set_playback_rate    = func_set_playback_rate;
 
