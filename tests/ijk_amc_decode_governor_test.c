@@ -241,7 +241,7 @@ static void test_stable_decoder_probes_once_upward(void)
     assert(fabs(action.target_rate - 36.0) < 0.01);
 }
 
-static void test_picture_queue_wait_is_not_decoder_failure(void)
+static void test_picture_queue_wait_preserves_positive_evidence(void)
 {
     IJKAMCDecodeGovernor governor;
     IJKAMCDecodeProfile profile;
@@ -254,16 +254,25 @@ static void test_picture_queue_wait_is_not_decoder_failure(void)
     action = emit_governor_window(
         &governor, &now_us, &pts, 30.0, 2.0, 10000);
     assert(action.assessment == IJK_AMC_CAPACITY_WARMUP);
-    for (index = 0; index < 4; ++index) {
+    for (index = 0; index < 3; ++index) {
         action = emit_governor_window(
             &governor, &now_us, &pts, 30.0, 2.0, 10000);
-        assert(action.assessment == IJK_AMC_CAPACITY_CONSTRAINED);
-        assert(!action.target_changed);
-        assert(!action.profile_changed);
+        assert(action.assessment == IJK_AMC_CAPACITY_STABLE);
     }
+    assert(action.target_changed);
+    assert(fabs(action.target_rate - 36.0) < 0.01);
+
+    for (index = 0; index < 3; ++index) {
+        action = emit_governor_window(
+            &governor, &now_us, &pts, 20.0, 1.0, 10000);
+        assert(action.assessment == IJK_AMC_CAPACITY_CONSTRAINED);
+    }
+    assert(action.target_changed);
+    assert(fabs(action.target_rate - 30.0) < 0.01);
+
     ijk_amc_decode_governor_get_profile(&governor, &profile);
-    assert(profile.sustained_rate == 0.0);
-    assert(profile.failed_rate == 0.0);
+    assert(fabs(profile.sustained_rate - 30.0) < 0.01);
+    assert(fabs(profile.upper_bound_rate - 36.0) < 0.01);
 }
 
 static IJKAMCCapacityResult emit_estimator_window(
@@ -339,7 +348,7 @@ static void test_first_failure_closes_discovery(void)
 
     ijk_amc_capacity_estimator_get_profile(&estimator, &current);
     assert(fabs(current.sustained_rate - 30.0) < 0.01);
-    assert(current.failed_rate >= 35.0);
+    assert(current.upper_bound_rate >= 35.0);
 
     now_us += 1000000;
     ijk_amc_capacity_estimator_reset(
@@ -366,9 +375,9 @@ static void test_capability_is_not_playback_rate_specific(void)
     IJKAMCDecodeProfile cached = {
         .sustained_rate = 48.0,
         .fallback_rate = 42.0,
-        .failed_rate = 54.0,
+        .upper_bound_rate = 54.0,
         .sustained_observations = 8,
-        .failure_observations = 1,
+        .upper_bound_observations = 1,
     };
     IJKAMCCapacityEstimator estimator;
     IJKAMCDecodeGovernor governor;
@@ -419,9 +428,9 @@ static void test_profile_round_trip(const char *directory)
     IJKAMCDecodeProfile saved = {
         .sustained_rate = 48.0,
         .fallback_rate = 42.0,
-        .failed_rate = 54.0,
+        .upper_bound_rate = 54.0,
         .sustained_observations = 7,
-        .failure_observations = 2,
+        .upper_bound_observations = 2,
     };
     IJKAMCDecodeProfile loaded = {0};
 
@@ -429,9 +438,9 @@ static void test_profile_round_trip(const char *directory)
     assert(ijk_amc_decode_profile_load(directory, key, &loaded) == 1);
     assert(fabs(loaded.sustained_rate - saved.sustained_rate) < 0.001);
     assert(fabs(loaded.fallback_rate - saved.fallback_rate) < 0.001);
-    assert(fabs(loaded.failed_rate - saved.failed_rate) < 0.001);
+    assert(fabs(loaded.upper_bound_rate - saved.upper_bound_rate) < 0.001);
     assert(loaded.sustained_observations == saved.sustained_observations);
-    assert(loaded.failure_observations == saved.failure_observations);
+    assert(loaded.upper_bound_observations == saved.upper_bound_observations);
 }
 
 int main(int argc, char **argv)
@@ -443,7 +452,7 @@ int main(int argc, char **argv)
     test_deadline_release_control();
     test_uniform_input_admission();
     test_stable_decoder_probes_once_upward();
-    test_picture_queue_wait_is_not_decoder_failure();
+    test_picture_queue_wait_preserves_positive_evidence();
     test_first_failure_closes_discovery();
     test_capability_is_not_playback_rate_specific();
     test_stall_recovery_is_separate_from_overload();

@@ -41,7 +41,7 @@ typedef struct IJKAMCDecodeGovernor {
     atomic_uint dropped_inputs;
 
     atomic_int profile_sustained_rate_milli;
-    atomic_int profile_failed_rate_milli;
+    atomic_int profile_upper_bound_rate_milli;
 
     _Atomic int64_t first_input_us;
     _Atomic int64_t last_input_us;

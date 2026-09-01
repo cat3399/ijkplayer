@@ -14,8 +14,9 @@
 #define IJK_AMC_CONFIRM_WINDOWS                3U
 #define IJK_AMC_OVERLOAD_WINDOWS               2U
 #define IJK_AMC_FAILURE_COOLDOWN_WINDOWS       1U
+#define IJK_AMC_INCONCLUSIVE_PROBE_WINDOWS     3U
 
-#define IJK_AMC_STABLE_DECODER_RATIO           0.88
+#define IJK_AMC_STABLE_DECODER_RATIO           0.95
 #define IJK_AMC_STABLE_MEDIA_RATIO             0.97
 #define IJK_AMC_OVERLOAD_DECODER_RATIO         0.75
 #define IJK_AMC_OVERLOAD_MEDIA_RATIO           0.90
@@ -65,7 +66,7 @@ static void reset_measurement(
     estimator->warmup_windows = 0;
     estimator->stable_windows = 0;
     estimator->overload_windows = 0;
-    estimator->neutral_windows = 0;
+    estimator->inconclusive_windows = 0;
     estimator->cooldown_windows = 0;
     estimator->target_validated = false;
     reset_window(estimator, now_us, admitted_inputs);
@@ -95,12 +96,12 @@ void ijk_amc_capacity_estimator_init(
             profile->fallback_rate <= estimator->sustained_rate) {
             estimator->fallback_rate = profile->fallback_rate;
         }
-        if (isfinite(profile->failed_rate) &&
-            profile->failed_rate > estimator->sustained_rate &&
-            profile->failure_observations > 0) {
-            estimator->failed_rate = profile->failed_rate;
-            estimator->failure_observations =
-                profile->failure_observations;
+        if (isfinite(profile->upper_bound_rate) &&
+            profile->upper_bound_rate > estimator->sustained_rate &&
+            profile->upper_bound_observations > 0) {
+            estimator->upper_bound_rate = profile->upper_bound_rate;
+            estimator->upper_bound_observations =
+                profile->upper_bound_observations;
         }
     }
     estimator->measurement_suspended = true;
@@ -161,7 +162,7 @@ static double choose_probe_target(
     double required_rate)
 {
     if (target >= required_rate - 0.001 ||
-        estimator->failed_rate > 0.0) {
+        estimator->upper_bound_rate > 0.0) {
         return target;
     }
     return fmin(required_rate, target + probe_step(estimator));
@@ -228,13 +229,13 @@ static void apply_failure(
     }
 
     if (tested_rate > estimator->sustained_rate + 0.001 &&
-        (!(estimator->failed_rate > 0.0) ||
-         tested_rate < estimator->failed_rate - 0.001)) {
-        estimator->failed_rate = tested_rate;
+        (!(estimator->upper_bound_rate > 0.0) ||
+         tested_rate < estimator->upper_bound_rate - 0.001)) {
+        estimator->upper_bound_rate = tested_rate;
         evidence_changed = true;
     }
     if (evidence_changed) {
-        estimator->failure_observations++;
+        estimator->upper_bound_observations++;
         result->profile_changed = true;
     }
     if (rollback < target - 0.001) {
@@ -246,7 +247,47 @@ static void apply_failure(
         result->target_rate <= estimator->sustained_rate + 0.001;
     estimator->stable_windows = 0;
     estimator->overload_windows = 0;
-    estimator->neutral_windows = 0;
+    estimator->inconclusive_windows = 0;
+    estimator->cooldown_windows =
+        IJK_AMC_FAILURE_COOLDOWN_WINDOWS;
+}
+
+/*
+ * Downstream pressure makes a probe inconclusive: it cannot prove decoder
+ * overload, but it also must not leave the governor parked above the last
+ * proven rate forever. Close that monotonic probe at its first unconfirmed
+ * level and retain the level as an upper boundary for this profile.
+ */
+static void close_inconclusive_probe(
+    IJKAMCCapacityEstimator *estimator,
+    double target,
+    double required_rate,
+    IJKAMCCapacityResult *result)
+{
+    double rollback;
+
+    if (!(estimator->sustained_rate > 0.0) ||
+        target <= estimator->sustained_rate + 0.001 ||
+        estimator->inconclusive_windows <
+            IJK_AMC_INCONCLUSIVE_PROBE_WINDOWS) {
+        return;
+    }
+
+    rollback = fmin(required_rate, estimator->sustained_rate);
+    if (!(estimator->upper_bound_rate > 0.0) ||
+        target < estimator->upper_bound_rate - 0.001) {
+        estimator->upper_bound_rate = target;
+        estimator->upper_bound_observations++;
+        result->profile_changed = true;
+    }
+    if (rollback < target - 0.001) {
+        result->target_rate = rollback;
+        result->target_changed = true;
+    }
+    estimator->target_validated = true;
+    estimator->stable_windows = 0;
+    estimator->overload_windows = 0;
+    estimator->inconclusive_windows = 0;
     estimator->cooldown_windows =
         IJK_AMC_FAILURE_COOLDOWN_WINDOWS;
 }
@@ -273,6 +314,7 @@ IJKAMCCapacityResult ijk_amc_capacity_estimator_observe(
     bool stable;
     bool overloaded;
     bool hard_overload;
+    bool queue_constrained;
 
     if (!estimator || now_us <= 0 || !(target_rate > 0.0) ||
         !(required_rate > 0.0) || !(playback_rate > 0.0)) {
@@ -329,8 +371,8 @@ IJKAMCCapacityResult ijk_amc_capacity_estimator_observe(
         estimator->window_first_lateness;
     result.lateness_growth = lateness_growth;
     result.queue_wait_ratio =
-        estimator->window_queue_wait_us /
-        (window_seconds * 1000000.0);
+        fmin(1.0, estimator->window_queue_wait_us /
+                  (window_seconds * 1000000.0));
 
     if (estimator->warmup_windows < IJK_AMC_WARMUP_WINDOWS) {
         estimator->warmup_windows++;
@@ -338,19 +380,13 @@ IJKAMCCapacityResult ijk_amc_capacity_estimator_observe(
         reset_window(estimator, now_us, admitted_inputs);
         return result;
     }
-    if (result.queue_wait_ratio > IJK_AMC_QUEUE_WAIT_RATIO_LIMIT ||
+    queue_constrained =
+        result.queue_wait_ratio > IJK_AMC_QUEUE_WAIT_RATIO_LIMIT ||
         estimator->window_max_queue_wait_us >
-            IJK_AMC_QUEUE_WAIT_EVENT_LIMIT_US) {
-        result.assessment = IJK_AMC_CAPACITY_CONSTRAINED;
-        estimator->stable_windows = 0;
-        estimator->overload_windows = 0;
-        estimator->neutral_windows = 0;
-        reset_window(estimator, now_us, admitted_inputs);
-        return result;
-    }
+            IJK_AMC_QUEUE_WAIT_EVENT_LIMIT_US;
 
     workload_ready =
-        result.admitted_rate >= target_rate * 0.85;
+        result.admitted_rate >= target_rate * 0.95;
     stable =
         workload_ready &&
         result.decoder_rate >=
@@ -376,7 +412,7 @@ IJKAMCCapacityResult ijk_amc_capacity_estimator_observe(
 
         result.assessment = IJK_AMC_CAPACITY_STABLE;
         estimator->overload_windows = 0;
-        estimator->neutral_windows = 0;
+        estimator->inconclusive_windows = 0;
         if (estimator->cooldown_windows > 0) {
             estimator->cooldown_windows--;
             estimator->stable_windows = 0;
@@ -394,10 +430,21 @@ IJKAMCCapacityResult ijk_amc_capacity_estimator_observe(
                 }
             }
         }
+    } else if (queue_constrained) {
+        /*
+         * Backpressure can hide decoder headroom but cannot invalidate a
+         * target that the decoder has already achieved in this window.
+         */
+        result.assessment = IJK_AMC_CAPACITY_CONSTRAINED;
+        estimator->stable_windows = 0;
+        estimator->overload_windows = 0;
+        estimator->inconclusive_windows++;
+        close_inconclusive_probe(
+            estimator, target_rate, required_rate, &result);
     } else if (overloaded) {
         result.assessment = IJK_AMC_CAPACITY_OVERLOAD;
         estimator->stable_windows = 0;
-        estimator->neutral_windows = 0;
+        estimator->inconclusive_windows = 0;
         estimator->overload_windows++;
         if (hard_overload ||
             estimator->overload_windows >= IJK_AMC_OVERLOAD_WINDOWS) {
@@ -413,7 +460,9 @@ IJKAMCCapacityResult ijk_amc_capacity_estimator_observe(
         estimator->stable_windows = 0;
         if (estimator->overload_windows > 0)
             estimator->overload_windows--;
-        estimator->neutral_windows++;
+        estimator->inconclusive_windows++;
+        close_inconclusive_probe(
+            estimator, target_rate, required_rate, &result);
     }
 
     reset_window(estimator, now_us, admitted_inputs);
@@ -431,9 +480,9 @@ void ijk_amc_capacity_estimator_get_profile(
         return;
     profile->sustained_rate = estimator->sustained_rate;
     profile->fallback_rate = estimator->fallback_rate;
-    profile->failed_rate = estimator->failed_rate;
+    profile->upper_bound_rate = estimator->upper_bound_rate;
     profile->sustained_observations =
         estimator->sustained_observations;
-    profile->failure_observations =
-        estimator->failure_observations;
+    profile->upper_bound_observations =
+        estimator->upper_bound_observations;
 }

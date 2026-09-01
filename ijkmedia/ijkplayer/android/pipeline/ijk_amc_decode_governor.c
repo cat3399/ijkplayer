@@ -78,8 +78,8 @@ static void publish_profile(IJKAMCDecodeGovernor *governor)
         rate_to_milli(governor->capacity.sustained_rate),
         memory_order_release);
     atomic_store_explicit(
-        &governor->profile_failed_rate_milli,
-        rate_to_milli(governor->capacity.failed_rate),
+        &governor->profile_upper_bound_rate_milli,
+        rate_to_milli(governor->capacity.upper_bound_rate),
         memory_order_release);
 }
 
@@ -113,7 +113,7 @@ void ijk_amc_decode_governor_init(
     atomic_init(&governor->admitted_inputs, 0);
     atomic_init(&governor->dropped_inputs, 0);
     atomic_init(&governor->profile_sustained_rate_milli, 0);
-    atomic_init(&governor->profile_failed_rate_milli, 0);
+    atomic_init(&governor->profile_upper_bound_rate_milli, 0);
     atomic_init(&governor->first_input_us, 0);
     atomic_init(&governor->last_input_us, 0);
     atomic_init(&governor->last_output_us, 0);

@@ -41,9 +41,9 @@ typedef struct IJKAMCCapacityEstimator {
 
     double sustained_rate;
     double fallback_rate;
-    double failed_rate;
+    double upper_bound_rate;
     unsigned int sustained_observations;
-    unsigned int failure_observations;
+    unsigned int upper_bound_observations;
 
     int64_t window_start_us;
     int64_t window_last_output_us;
@@ -59,7 +59,7 @@ typedef struct IJKAMCCapacityEstimator {
     unsigned int warmup_windows;
     unsigned int stable_windows;
     unsigned int overload_windows;
-    unsigned int neutral_windows;
+    unsigned int inconclusive_windows;
     unsigned int cooldown_windows;
     bool measurement_suspended;
     bool target_validated;

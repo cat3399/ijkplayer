@@ -4,8 +4,9 @@
  * Copyright (c) 2026 The ijkplayer contributors
  *
  * Versioned, per-decoder capability storage.  Version four invalidates the
- * earlier presentation-driven samples: only decoder-stage observations that
- * were free of picture-queue backpressure may become persistent capability.
+ * earlier presentation-driven samples. Decoder throughput is the capability
+ * source; downstream backpressure may suppress negative inference but cannot
+ * erase throughput that the decoder demonstrably achieved.
  */
 
 #include "ijk_amc_decode_profile.h"
@@ -75,7 +76,7 @@ static bool profile_is_valid(const IJKAMCDecodeProfile *profile)
     if (!profile ||
         !optional_rate_is_valid(profile->sustained_rate) ||
         !optional_rate_is_valid(profile->fallback_rate) ||
-        !optional_rate_is_valid(profile->failed_rate)) {
+        !optional_rate_is_valid(profile->upper_bound_rate)) {
         return false;
     }
     if (profile->sustained_rate < 1.0 ||
@@ -86,13 +87,13 @@ static bool profile_is_valid(const IJKAMCDecodeProfile *profile)
         profile->fallback_rate > profile->sustained_rate) {
         return false;
     }
-    if (profile->failed_rate > 0.0 &&
-        (profile->failed_rate <= profile->sustained_rate ||
-         profile->failure_observations == 0)) {
+    if (profile->upper_bound_rate > 0.0 &&
+        (profile->upper_bound_rate <= profile->sustained_rate ||
+         profile->upper_bound_observations == 0)) {
         return false;
     }
-    if (profile->failed_rate == 0.0 &&
-        profile->failure_observations != 0) {
+    if (profile->upper_bound_rate == 0.0 &&
+        profile->upper_bound_observations != 0) {
         return false;
     }
     return true;
@@ -127,9 +128,9 @@ int ijk_amc_decode_profile_load(
         &stored_hash,
         &loaded.sustained_rate,
         &loaded.fallback_rate,
-        &loaded.failed_rate,
+        &loaded.upper_bound_rate,
         &loaded.sustained_observations,
-        &loaded.failure_observations);
+        &loaded.upper_bound_observations);
     fclose(file);
     if (ret != 7 || strcmp(magic, IJK_AMC_PROFILE_MAGIC) ||
         stored_hash != profile_key_hash(key) || !profile_is_valid(&loaded)) {
@@ -182,9 +183,9 @@ int ijk_amc_decode_profile_save(
             profile_key_hash(key),
             profile->sustained_rate,
             profile->fallback_rate,
-            profile->failed_rate,
+            profile->upper_bound_rate,
             profile->sustained_observations,
-            profile->failure_observations) < 0 ||
+            profile->upper_bound_observations) < 0 ||
         fflush(file) != 0 || fsync(fileno(file)) != 0) {
         ret = errno ? -errno : -EIO;
         fclose(file);
