@@ -3730,9 +3730,13 @@ static int read_thread(void *arg)
         av_dict_set(&ffp->format_opts, "scan_all_pmts", NULL, AV_DICT_MATCH_CASE);
 
     if (initial_position_requested) {
-        initial_position_demuxer_handled =
-            !av_dict_get(ffp->format_opts, "initial_position", NULL,
-                         AV_DICT_MATCH_CASE);
+        int64_t position_applied = 0;
+
+        /* Consuming an option only acknowledges the request. The demuxer
+         * must confirm that it actually positioned all of its components. */
+        initial_position_demuxer_handled = ic->priv_data &&
+            av_opt_get_int(ic->priv_data, "initial_position_applied", 0,
+                           &position_applied) >= 0 && position_applied > 0;
         av_dict_set(&ffp->format_opts, "initial_position", NULL,
                     AV_DICT_MATCH_CASE);
     }
