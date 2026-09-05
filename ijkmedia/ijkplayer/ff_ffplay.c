@@ -4200,26 +4200,36 @@ static int read_thread(void *arg)
                 }
             }
         }
+        /* A drained input stays terminal until a seek resets it. Reading
+         * again cannot recover failed transport and must not enqueue EOS
+         * repeatedly while the decoders drain their remaining packets. */
+        if (is->eof) {
+            SDL_LockMutex(wait_mutex);
+            SDL_CondWaitTimeout(is->continue_read_thread, wait_mutex, 100);
+            SDL_UnlockMutex(wait_mutex);
+            continue;
+        }
         pkt->flags = 0;
         ret = av_read_frame(ic, pkt);
         if (ret < 0) {
-            int pb_eof = 0;
-            int pb_error = 0;
-            if ((ret == AVERROR_EOF || avio_feof(ic->pb)) && !is->eof) {
-                ffp_check_buffering_l(ffp);
-                pb_eof = 1;
-                // check error later
-            }
-            if (ic->pb && ic->pb->error) {
-                pb_eof = 1;
-                pb_error = ic->pb->error;
-            }
-            if (ret == AVERROR_EXIT) {
-                pb_eof = 1;
-                pb_error = AVERROR_EXIT;
-            }
+            if (ret == AVERROR_EOF && ic->pb && ic->pb->error < 0 &&
+                ic->pb->error != AVERROR_EOF)
+                ret = ic->pb->error;
 
-            if (pb_eof) {
+            /* Like FFmpeg's demux worker, only EAGAIN requests a retry.
+             * DASH/HLS errors belong to a child AVIO; the manifest's pb is
+             * not evidence that media reads are healthy (or at EOF). */
+            if (ret != AVERROR(EAGAIN)) {
+                if (ret != AVERROR_EOF) {
+                    ffp->error = last_error = ret;
+                    av_log(ffp, AV_LOG_ERROR, "av_read_frame error: %s\n",
+                           ffp_get_error_string(ret));
+                    ffp_toggle_buffering(ffp, 0);
+                    toggle_pause(ffp, 1);
+                    goto fail;
+                }
+
+                ffp_check_buffering_l(ffp);
                 if (is->video_stream >= 0)
                     packet_queue_put_nullpacket(&is->videoq, is->video_stream);
                 if (is->audio_stream >= 0)
@@ -4227,32 +4237,14 @@ static int read_thread(void *arg)
                 if (is->subtitle_stream >= 0)
                     packet_queue_put_nullpacket(&is->subtitleq, is->subtitle_stream);
                 is->eof = 1;
-            }
-            if (pb_error) {
-                if (is->video_stream >= 0)
-                    packet_queue_put_nullpacket(&is->videoq, is->video_stream);
-                if (is->audio_stream >= 0)
-                    packet_queue_put_nullpacket(&is->audioq, is->audio_stream);
-                if (is->subtitle_stream >= 0)
-                    packet_queue_put_nullpacket(&is->subtitleq, is->subtitle_stream);
-                is->eof = 1;
-                ffp->error = pb_error;
-                av_log(ffp, AV_LOG_ERROR, "av_read_frame error: %s\n", ffp_get_error_string(ffp->error));
-                // break;
-            } else {
                 ffp->error = 0;
-            }
-            if (is->eof) {
                 ffp_toggle_buffering(ffp, 0);
-                SDL_Delay(100);
             }
             SDL_LockMutex(wait_mutex);
             SDL_CondWaitTimeout(is->continue_read_thread, wait_mutex, 10);
             SDL_UnlockMutex(wait_mutex);
             ffp_statistic_l(ffp);
             continue;
-        } else {
-            is->eof = 0;
         }
 
         if (pkt->flags & AV_PKT_FLAG_DISCONTINUITY) {
